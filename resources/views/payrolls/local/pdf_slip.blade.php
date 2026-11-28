@@ -1133,85 +1133,14 @@ $maternitySettledAmount = (float) ($payroll->maternity_settled_amount ?? 0);
 
 
     /*
-
-
-
     |--------------------------------------------------------------------------
-
-
-
-    | GANTUNGAN
-
-
-
+    | GANTUNGAN PERIODE SEBELUMNYA
     |--------------------------------------------------------------------------
-
-
-
-    |
-
-
-
-    | gantungan_deduction
-
-
-
-    | = gantungan periode berjalan.
-
-
-
-    |
-
-
-
-    | previous_gantungan_deduction
-
-
-
-    | = gantungan periode sebelumnya yang DIBAYARKAN/DIPOTONG
-
-
-
-    |   pada payroll bulan ini.
-
-
-
-    |
-
-
-
+    | Hanya saldo periode sebelumnya yang dipotong pada payroll bulan ini.
+    | Gantungan periode berjalan disimpan untuk payroll periode berikutnya.
     */
 
-
-
-
-
-
-
-    $currentGantunganDays = (float) ($payroll->gantungan_days ?? 0);
-
-
-
-
-
-
-
-    $currentGantunganDeduction =
-
-
-
-        (float) ($payroll->gantungan_deduction ?? 0);
-
-
-
-
-
-
-
     $previousGantunganDeduction =
-
-
-
         (float) ($payroll->previous_gantungan_deduction ?? 0);
 
 
@@ -2181,177 +2110,10 @@ $maternitySettledAmount = (float) ($payroll->maternity_settled_amount ?? 0);
 
             <!-- ==================================================
 
-
-
-                 CURRENT GANTUNGAN — INFORMASI SAJA
-
-
-
-            =================================================== -->
-
-
-
-
-
-
-
-            <div class="border-top" style="margin-top: 7px; padding-top: 5px;">
-
-
-
-
-
-
-
-                <div class="fw-bold">
-
-
-
-                    Gantungan Periode Berjalan :
-
-
-
-                </div>
-
-
-
-
-
-
-
-                <table class="salary-table">
-
-
-
-
-
-
-
-                    <tr>
-
-
-
-
-
-
-
-                        <td style="width: 65%;">
-
-
-
-                            Gantungan
-
-
-
-                        </td>
-
-
-
-
-
-
-
-                        <td class="amount" style="width: 35%;">
-
-
-
-                            {{ number_format($currentGantunganDays, 1, ',', '.') }} hari
-
-
-
-                        </td>
-
-
-
-
-
-
-
-                    </tr>
-
-
-
-
-
-
-
-                    <tr>
-
-
-
-
-
-
-
-                        <td class="small">
-
-
-
-                            Tidak dipotong pada periode berjalan
-
-
-
-                        </td>
-
-
-
-
-
-
-
-                        <td class="amount small">
-
-
-
-                            Rp {{ number_format($currentGantunganDeduction, 0, ',', '.') }}
-
-
-
-                        </td>
-
-
-
-
-
-
-
-                    </tr>
-
-
-
-
-
-
-
-                </table>
-
-
-
-
-
-
-
-            </div>
-
-
-
-
-
-
-
-
-
-
-
-            <!-- ==================================================
-
-
-
                  TOTAL PENGHASILAN
 
-
-
             =================================================== -->
+
 
 
 
@@ -2507,7 +2269,7 @@ $maternitySettledAmount = (float) ($payroll->maternity_settled_amount ?? 0);
                     @if($maternityHoldAmount > 0)
                         <tr>
                             <td class="deduction-number">{{ $deductionNumber++ }}.</td>
-                            <td class="deduction-name">Penahanan Gaji Cuti Melahirkan</td>
+                            <td class="deduction-name">Penahanan Gaji Bersih Cuti Melahirkan</td>
                             <td class="deduction-value">Rp {{ number_format($maternityHoldAmount, 0, ',', '.') }}</td>
                         </tr>
                     @endif
@@ -2515,7 +2277,7 @@ $maternitySettledAmount = (float) ($payroll->maternity_settled_amount ?? 0);
                     @if($maternitySettledAmount > 0)
                         <tr>
                             <td class="deduction-number">{{ $deductionNumber++ }}.</td>
-                            <td class="deduction-name">CM Dialihkan ke Settlement Terpisah</td>
+                            <td class="deduction-name">Gaji Bersih CM Dialihkan ke Settlement</td>
                             <td class="deduction-value">Rp {{ number_format($maternitySettledAmount, 0, ',', '.') }}</td>
                         </tr>
                     @endif
@@ -2827,11 +2589,13 @@ $maternitySettledAmount = (float) ($payroll->maternity_settled_amount ?? 0);
                         </div>
 
                         <div style="margin-top: 5px;">
-                            Sebelum verifikasi, hak CM yang sudah diperoleh ditahan dari payroll.
-                            Setelah HRD memverifikasi dokumen, hak CM sebelum tanggal verifikasi
-                            dibayar melalui settlement terpisah oleh Keuangan. Hari CM setelah
-                            verifikasi masuk payroll normal. Nilai settlement yang sudah dibayar
-                            dikurangkan dari payroll agar tidak terjadi pembayaran ganda.
+                            Payroll terlebih dahulu menghitung BPJS, PPh21, serta potongan normal.
+                            Bagian gaji bersih yang terkait hari kerja CM kemudian ditahan dan
+                            diakumulasikan dengan saldo bersih bulan berikutnya sampai CM selesai.
+                            Setelah HRD memverifikasi dokumen, saldo neto dibayar melalui settlement
+                            terpisah oleh Keuangan. BPJS/PPh21 yang sudah dialokasikan pada payroll
+                            sumber tidak dipotong ulang saat transfer. Hari CM setelah verifikasi
+                            dibayarkan melalui payroll normal.
                         </div>
 
 
@@ -2842,111 +2606,15 @@ $maternitySettledAmount = (float) ($payroll->maternity_settled_amount ?? 0);
 
                     @else
 
-
-
-
-
-
-
-                        @if($currentGantunganDays > 0)
-
-
-
-
-
-
-
-                            <div class="fw-bold">
-
-
-
-                                Gantungan:
-
-
-
+                        @if($previousGantunganDeduction > 0)
+                            <div class="fw-bold">Gantungan Periode Sebelumnya</div>
+                            <div style="margin-top: 4px;">
+                                Saldo gantungan dari periode sebelumnya telah dipotong
+                                pada payroll {{ $payroll->period_month }}.
                             </div>
-
-
-
-
-
-
-
-                            <div style="margin-top: 3px;">
-
-
-
-                                {{ number_format($currentGantunganDays, 1, ',', '.') }}
-
-
-
-                                hari pada periode
-
-
-
-                                {{ $payroll->period_month }}.
-
-
-
-                            </div>
-
-
-
-
-
-
-
-                            <div style="margin-top: 5px;">
-
-
-
-                                Gantungan periode berjalan
-
-
-
-                                belum dipotong pada slip ini.
-
-
-
-                            </div>
-
-
-
-
-
-
-
                         @else
-
-
-
-
-
-
-
-                            <div>
-
-
-
-                                -
-
-
-
-                            </div>
-
-
-
-
-
-
-
+                            <div>-</div>
                         @endif
-
-
-
-
-
-
 
                     @endif
 
@@ -3041,11 +2709,9 @@ $maternitySettledAmount = (float) ($payroll->maternity_settled_amount ?? 0);
 ============================================================= -->
 <div class="info-note">
     <strong>Keterangan:</strong>
-    Gantungan periode berjalan merupakan hari tidak dibayar
-    setelah tanggal cutoff dan tidak dipotong pada periode ini.
-    Gantungan tersebut akan menjadi potongan pada periode berikutnya
-
-    sesuai perhitungan payroll.
+    Gantungan yang terbentuk pada periode ini, apabila ada, akan dipotong
+    pada payroll periode berikutnya. Potongan gantungan pada slip ini
+    hanya berasal dari periode sebelumnya.
 
 </div>
 </body>

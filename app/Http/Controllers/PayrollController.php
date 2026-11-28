@@ -2490,13 +2490,12 @@ class PayrollController extends Controller
                     );
 
                 // ====================================================
-                // MATERNITY LEAVE - DAILY HOLD / SETTLEMENT OFFSET
+                // MATERNITY LEAVE - NET DAILY HOLD / SETTLEMENT OFFSET
                 // ====================================================
-                // Before HRD verification: accrued CM days are held from
-                // regular payroll. After verification: dates already placed
-                // in a settlement are deducted from regular payroll because
-                // they are paid through the separate settlement transaction.
-                // CM dates after verification remain payable in normal payroll.
+                // CM hold is based on NET salary after ordinary BPJS/PPh21
+                // and other payroll deductions. It is NOT a gross wage hold.
+                // For a verified case, preserve original net holds and deduct
+                // only net accruals that had no source payroll yet.
                 // ====================================================
 
                 $cmAttendanceDates = [];
@@ -2521,7 +2520,7 @@ class PayrollController extends Controller
                         && $cmDate->format('Y-m-d') === $attendanceDate
                         && !$cmDate->lt($periodStart)
                         && !$cmDate->gt($periodEnd)
-                        && $cmDate->lt($today) // never hold an unearned future/today CM day
+                        && $cmDate->lt($today)
                         && !$cmDate->isSunday()
                         && $maternityCase
                         && $maternityCase->containsDate($cmDate)
@@ -2542,9 +2541,8 @@ class PayrollController extends Controller
 
                 if ($maternityCase) {
                     if ($maternityCase->status === 'verified') {
-                        // A payroll that already withheld CM before HRD verification
-                        // must retain that original hold if the month is recalculated.
-                        // The same amount is settled separately, not deducted twice.
+                        // These are days already withheld by an existing payroll.
+                        // The amount column in accruals now represents NET salary.
                         if ($existing?->id_payroll) {
                             $originalHeldAccruals = MaternityLeaveAccrual::query()
                                 ->where('maternity_case_id', $maternityCase->id)
@@ -2557,16 +2555,12 @@ class PayrollController extends Controller
                                 ->get(['amount', 'attendance_date']);
 
                             $maternityHoldDays = (float) $originalHeldAccruals->count();
-                            $maternityHoldAmount = round(
-                                (float) $originalHeldAccruals->sum('amount'),
-                                2
-                            );
+                            $maternityHoldAmount = round((float) $originalHeldAccruals->sum('amount'), 2);
                         }
 
-                        // Only offset days which were accrued before the month
-                        // payroll existed. A non-null payroll_id means the original
-                        // payroll already withheld this day and must not be deducted
-                        // a second time after settlement.
+                        // A NULL payroll_id means the CM net entitlement was
+                        // settled before its monthly payroll existed. Deduct it
+                        // from this payroll's payable net to prevent double pay.
                         $settledAccruals = MaternityLeaveAccrual::query()
                             ->where('maternity_case_id', $maternityCase->id)
                             ->whereNotNull('settlement_id')
@@ -2578,18 +2572,11 @@ class PayrollController extends Controller
                             ->get(['amount', 'attendance_date']);
 
                         $maternitySettledDays = (float) $settledAccruals->count();
-                        $maternitySettledAmount = round(
-                            (float) $settledAccruals->sum('amount'),
-                            2
-                        );
+                        $maternitySettledAmount = round((float) $settledAccruals->sum('amount'), 2);
                     } elseif (!$maternityCase->released_at) {
+                        // Amount is calculated later, after BPJS/PPh21 and other
+                        // ordinary deductions are known.
                         $maternityHoldDays = (float) count($cmAttendanceDates);
-                        // Round the daily entitlement first so it matches the
-                        // per-date accrual snapshots used by CM settlement.
-                        $maternityHoldAmount = round(
-                            round($dailyWage, 2) * $maternityHoldDays,
-                            2
-                        );
                     }
                 }
 
@@ -2656,30 +2643,10 @@ class PayrollController extends Controller
                     +
                     $incentive;
 
-                // CM yang ditahan melalui payroll belum menjadi penghasilan
-                // yang dibayarkan pada masa pajak tersebut. Settlement baru
-                // masuk basis PPh21 pada bulan transfer aktual oleh Keuangan.
-                $taxableGrossSalary = max(
-                    0,
-                    $grossSalary - $maternityHoldAmount - $maternitySettledAmount
-                );
-
-                // Settlement wages are taxable in the month they are actually transferred.
-                $settlementTaxRows = MaternityLeaveSettlement::query()
-                    ->where('employee_id', $empId)
-                    ->where('status', 'paid')
-                    ->whereBetween('payment_date', [
-                        $periodStart->toDateString(),
-                        $periodEnd->toDateString(),
-                    ])
-                    ->get(['gross_amount', 'pph21_amount']);
-
-                $settlementGrossPaidThisMonth = (float) $settlementTaxRows->sum('gross_amount');
-                $settlementPphPaidThisMonth = (float) $settlementTaxRows->sum('pph21_amount');
-                $taxableGrossWithSettlements = max(
-                    0,
-                    $taxableGrossSalary + $settlementGrossPaidThisMonth
-                );
+                // Normal PPh21 remains calculated on the full earned gross
+                // in its source payroll month. The later CM settlement is
+                // already NET and must not be taxed a second time at transfer.
+                $taxableGrossSalary = max(0, $grossSalary);
 
                 // ====================================================
                 // BPJS
@@ -2786,32 +2753,66 @@ class PayrollController extends Controller
                         $employee,
                         $contract,
                         $period,
-                        $taxableGrossWithSettlements,
+                        $taxableGrossSalary,
                         $bpjsTkDeduction
                     );
                 } else {
                     $pph21Rate = $this->calculateTerRateByCategory(
                         $terCategory,
-                        $taxableGrossWithSettlements
+                        $taxableGrossSalary
                     );
 
-                    $totalPeriodPph21 = $taxableGrossWithSettlements * $pph21Rate;
+                    $totalPeriodPph21 = $taxableGrossSalary * $pph21Rate;
                 }
 
-                // PPh21 already withheld from a separate settlement transfer
-                // must not be deducted again in this monthly payroll.
-                $pph21Deduction = round(
-                    $totalPeriodPph21 - $settlementPphPaidThisMonth,
-                    2
-                );
+                $pph21Deduction = round($totalPeriodPph21, 2);
+
+                // ====================================================
+                // NET CM HOLD
+                // ====================================================
+                // First compute the normal NET pay after the same monthly
+                // deductions as a non-CM employee. Then withhold only the
+                // share attributable to CM weekdays. A full-month CM schedule
+                // is capped at 100% of the month's net pay (e.g. 27 CM days
+                // with a 26-day divisor must never exceed one net salary).
+                // ====================================================
+
+                if (
+                    $maternityCase
+                    && $maternityCase->status !== 'verified'
+                    && !$maternityCase->released_at
+                    && $maternityHoldDays > 0
+                ) {
+                    $normalNetBeforeMaternityHold = max(
+                        0,
+                        $grossSalary
+                        - $bpjsTkDeduction
+                        - $bpjsKsDeduction
+                        - $pph21Deduction
+                        - $cashAdvance
+                        - $previousGantunganDeduction
+                        - $otherDeductions
+                        - $maternitySettledAmount
+                    );
+
+                    $holdRatio = min(
+                        1,
+                        $maternityHoldDays / max(1, (float) $standardWorkDays)
+                    );
+
+                    $maternityHoldAmount = round(
+                        $normalNetBeforeMaternityHold * $holdRatio,
+                        2
+                    );
+                }
 
                 // ====================================================
                 // TOTAL DEDUCTIONS
                 // ====================================================
                 //
                 // Current gantungan TIDAK masuk.
-                //
                 // Previous gantungan MASUK.
+                // CM hold and settlement offsets below are NET amounts.
                 // ====================================================
 
                 $totalDeductions =
@@ -4447,27 +4448,27 @@ class PayrollController extends Controller
                     }
 
                     break;
-
                 case 'SKD':
                 case 'C':
-                case 'CM':
                 case 'M/HB':
 
+                    // CM is counted separately below, not as paid absence.
                     $paidAbsenceDays += 1;
 
-                    if ($status === 'CM') {
-                        $maternityLeaveDays += 1;
-                    }
-
-                    if (
-                        $status === 'CM'
-                        ||
-                        $status === 'M/HB'
-                    ) {
+                    if ($status === 'M/HB') {
                         $normativeDays += 1;
                     }
 
                     break;
+
+                case 'CM':
+
+                    // CM remains a distinct normative day and paid wage entitlement.
+                    $maternityLeaveDays += 1;
+                    $normativeDays += 1;
+
+                    break;
+
 
                 case 'HB':
 
@@ -4501,7 +4502,7 @@ class PayrollController extends Controller
 
             'paid_days' =>
                 round(
-                    $presentDays + $paidAbsenceDays,
+                    $presentDays + $paidAbsenceDays + $maternityLeaveDays,
                     1
                 ),
 
@@ -4517,7 +4518,9 @@ class PayrollController extends Controller
                     +
                     $unpaidAbsenceDays
                     +
-                    $paidAbsenceDays,
+                    $paidAbsenceDays
+                    +
+                    $maternityLeaveDays,
                     1
                 ),
 
@@ -4990,8 +4993,6 @@ class PayrollController extends Controller
                 ->get([
                     'period_month',
                     'gross_salary',
-                    'maternity_hold_amount',
-                    'maternity_settled_amount',
                     'bpjs_tk_deduction',
                     'pph21_deduction',
                 ]);
@@ -5001,12 +5002,9 @@ class PayrollController extends Controller
         $pph21BeforeCurrent = 0.0;
 
         foreach ($previousPayrolls as $row) {
-            $grossBeforeCurrent += max(
-                0,
-                (float) ($row->gross_salary ?? 0)
-                    - (float) ($row->maternity_hold_amount ?? 0)
-                    - (float) ($row->maternity_settled_amount ?? 0)
-            );
+            // Net CM hold / settlement offset does not reduce the gross
+            // income that was already included in the source payroll tax base.
+            $grossBeforeCurrent += max(0, (float) ($row->gross_salary ?? 0));
 
             $retirementBeforeCurrent +=
                 (float) (
@@ -5021,15 +5019,26 @@ class PayrollController extends Controller
                 );
         }
 
-        $previousPaidSettlements = MaternityLeaveSettlement::query()
-            ->where('employee_id', $employee->id_employee)
-            ->where('status', 'paid')
-            ->whereDate('payment_date', '>=', $yearStart . '-01')
-            ->whereDate('payment_date', '<', $periodDate->copy()->startOfMonth()->toDateString())
+        // A settlement paid later is not a second taxable event in this model.
+        // If HRD verified before a monthly payroll existed, its source-period
+        // gross/PPh estimate is included from the un-offset daily accruals.
+        $unoffsetAccruals = MaternityLeaveAccrual::query()
+            ->whereNotNull('settlement_id')
+            ->whereNull('payroll_id')
+            ->whereBetween('attendance_date', [
+                $yearStart . '-01',
+                $periodDate->copy()->startOfMonth()->subDay()->toDateString(),
+            ])
+            ->where(function ($query): void {
+                $query->whereNull('offset_payroll_id')
+                    ->orWhereHas('offsetPayroll', function ($payrollQuery): void {
+                        $payrollQuery->whereNotIn('status', ['Approved', 'Paid']);
+                    });
+            })
             ->get(['gross_amount', 'pph21_amount']);
 
-        $grossBeforeCurrent += (float) $previousPaidSettlements->sum('gross_amount');
-        $pph21BeforeCurrent += (float) $previousPaidSettlements->sum('pph21_amount');
+        $grossBeforeCurrent += (float) $unoffsetAccruals->sum('gross_amount');
+        $pph21BeforeCurrent += (float) $unoffsetAccruals->sum('pph21_amount');
 
         $actualGross =
             $grossBeforeCurrent
@@ -5247,16 +5256,78 @@ class PayrollController extends Controller
     }
 
     /**
-     * Calculate the incremental PPh21 withheld from a maternity settlement.
-     * This implementation assumes the held CM amount is not legally due until
-     * HRD verification/payment, so it enters the payment month's TER/final tax
-     * basis. PMK 168/2023 Pasal 19 also taxes income when it becomes due if that
-     * happens before payment; Finance/Tax must confirm this assumption for the
-     * company's employment/payroll policy before production use.
-     * The existing TER table and final-period calculation remain the shared
-     * computational source for payroll and settlement.
+     * Estimate the ordinary monthly salary deductions for a CM accrual when
+     * HRD verifies before the source-month payroll exists. The resulting NET
+     * amount is snapshotted once; a later monthly payroll offsets that same
+     * NET amount so no duplicate transfer occurs.
      *
-     * @return array{pph21_amount:float,net_amount:float,tax_period:string,taxable_gross_basis:float,ter_rate:?float}
+     * @return array{gross_amount:float,bpjs_tk_amount:float,bpjs_ks_amount:float,pph21_amount:float,other_deductions_amount:float,net_amount:float}
+     */
+    public function estimateMaternityMonthlyComponents(
+        Employee $employee,
+        $contract,
+        string $period
+    ): array {
+        $basic = max(0, (float) ($contract->basic_salary ?? 0));
+        $level = (int) ($contract->level ?? 0);
+        $allowance = $basic > 0 && $level > 0
+            ? round($basic * ($level * 0.02), 2)
+            : 0.0;
+        $gross = round($basic + $allowance, 2);
+
+        $tkRate = (float) CompanySetting::get('bpjs_tk_employee_rate', 2.0) / 100;
+        $ksRate = (float) CompanySetting::get('bpjs_ks_employee_rate', 1.0) / 100;
+        $ksCap = (float) CompanySetting::get('bpjs_ks_max_cap', 12000000);
+
+        if ((bool) ($contract->use_manual_bpjs ?? false)) {
+            $bpjsTk = max(0, (float) ($contract->manual_bpjs_tk_employee ?? 0));
+            $bpjsKs = max(0, (float) ($contract->manual_bpjs_ks_employee ?? 0));
+        } else {
+            $bpjsTk = (bool) ($contract->is_bpjstk_active ?? false)
+                ? $gross * $tkRate
+                : 0.0;
+            $bpjsKs = (bool) ($contract->is_bpjs_health_active ?? false)
+                ? min($gross, $ksCap) * $ksRate
+                : 0.0;
+        }
+
+        $bpjsTk = round($bpjsTk, 2);
+        $bpjsKs = round($bpjsKs, 2);
+
+        if ($this->isPph21FinalPeriod($period, $contract)) {
+            $pph21 = $this->calculateFinalPph21(
+                $employee,
+                $contract,
+                $period,
+                $gross,
+                $bpjsTk
+            );
+        } else {
+            $rate = $this->calculateTerRateByCategory(
+                $this->resolveTerCategory($contract),
+                $gross
+            );
+            $pph21 = $gross * $rate;
+        }
+
+        $pph21 = round(max(0, $pph21), 2);
+        $net = round(max(0, $gross - $bpjsTk - $bpjsKs - $pph21), 2);
+
+        return [
+            'gross_amount' => $gross,
+            'bpjs_tk_amount' => $bpjsTk,
+            'bpjs_ks_amount' => $bpjsKs,
+            'pph21_amount' => $pph21,
+            'other_deductions_amount' => 0.0,
+            'net_amount' => $net,
+        ];
+    }
+
+    /**
+     * Backward-compatible method name retained for older callers.
+     * CM settlement is now already NET of source-month deductions, so this
+     * method only returns the stored allocation summary and never charges tax
+     * on the transfer month.
      */
     public function calculateMaternitySettlementTax(
         int $employeeId,
@@ -5264,131 +5335,13 @@ class PayrollController extends Controller
         string $paymentDate,
         int $excludeSettlementId
     ): array {
-        $date = Carbon::parse($paymentDate)->startOfDay();
-        $period = $date->format('Y-m');
-
-        $employee = Employee::query()->findOrFail($employeeId);
-        $employeeContract = EmployeeContract::query()
+        $settlement = MaternityLeaveSettlement::query()
+            ->whereKey($excludeSettlementId)
             ->where('employee_id', $employeeId)
-            ->first();
+            ->firstOrFail();
 
-        if (!$employeeContract) {
-            throw \Illuminate\Validation\ValidationException::withMessages([
-                'settlement' => 'Master kontrak karyawan tidak ditemukan untuk menghitung PPh21 settlement.',
-            ]);
-        }
-
-        $histories = ContractHistoryLocal::query()
-            ->where('contract_id', $employeeContract->id_contract)
-            ->orderBy('start_date')
-            ->get();
-        $contract = ContractHistoryResolver::uniqueForDate($histories, $date);
-
-        if (!$contract) {
-            throw \Illuminate\Validation\ValidationException::withMessages([
-                'settlement' => 'Tidak ditemukan tepat satu Contract History yang berlaku pada tanggal transfer. Perbaiki histori kontrak terlebih dahulu.',
-            ]);
-        }
-
-        $payroll = Payroll::query()
-            ->where('employee_id', $employeeId)
-            ->where('period_month', $period)
-            ->orderByDesc('id_payroll')
-            ->first();
-
-        if ($payroll) {
-            $regularGross = max(
-                0,
-                (float) $payroll->gross_salary
-                    - (float) $payroll->maternity_hold_amount
-                    - (float) ($payroll->maternity_settled_amount ?? 0)
-            );
-            $currentBpjsTkDeduction = (float) $payroll->bpjs_tk_deduction;
-        } else {
-            $basic = (float) $contract->basic_salary;
-            $level = (int) ($contract->level ?? 0);
-            $allowance = $basic > 0 && $level > 0
-                ? round($basic * ($level * 0.02), 2)
-                : 0.0;
-            $currentMonthSettlementAccrual = (float) MaternityLeaveAccrual::query()
-                ->where('settlement_id', $excludeSettlementId)
-                ->whereNull('payroll_id')
-                ->whereBetween('attendance_date', [
-                    $date->copy()->startOfMonth()->toDateString(),
-                    $date->copy()->endOfMonth()->toDateString(),
-                ])
-                ->sum('amount');
-
-            // When this month's payroll does not exist yet, its monthly salary
-            // estimate must exclude same-month CM days already included in this
-            // settlement; otherwise the tax preview would count those days twice.
-            $regularGross = max(0, $basic + $allowance - $currentMonthSettlementAccrual);
-            if ((bool) ($contract->use_manual_bpjs ?? false)) {
-                $currentBpjsTkDeduction = (float) ($contract->manual_bpjs_tk_employee ?? 0);
-            } elseif ((bool) ($contract->is_bpjstk_active ?? false)) {
-                $tkRate = (float) CompanySetting::get('bpjs_tk_employee_rate', 2.0) / 100;
-                $currentBpjsTkDeduction = ($basic + $allowance) * $tkRate;
-            } else {
-                $currentBpjsTkDeduction = 0.0;
-            }
-        }
-
-        $otherPaidSettlements = MaternityLeaveSettlement::query()
-            ->where('employee_id', $employeeId)
-            ->where('status', 'paid')
-            ->where('id', '!=', $excludeSettlementId)
-            ->whereBetween('payment_date', [
-                $date->copy()->startOfMonth()->toDateString(),
-                $date->copy()->endOfMonth()->toDateString(),
-            ])
-            ->get(['gross_amount', 'pph21_amount']);
-
-        $otherSettlementGross = (float) $otherPaidSettlements->sum('gross_amount');
-        $baselineGross = max(0, $regularGross + $otherSettlementGross);
-        $combinedGross = max(0, $baselineGross + $settlementGross);
-
-        // Calculate the marginal tax caused by THIS settlement only.
-        // The baseline already includes regular payroll and any other settlements
-        // paid in this tax month, so the difference avoids charging this case for
-        // tax that belongs to monthly salary or another settlement.
-        $terRatePercent = null;
-        if ($this->isPph21FinalPeriod($period, $contract)) {
-            $taxWithSettlement = $this->calculateFinalPph21(
-                $employee,
-                $contract,
-                $period,
-                $combinedGross,
-                $currentBpjsTkDeduction
-            );
-            $taxWithoutSettlement = $this->calculateFinalPph21(
-                $employee,
-                $contract,
-                $period,
-                $baselineGross,
-                $currentBpjsTkDeduction
-            );
-        } else {
-            $category = $this->resolveTerCategory($contract);
-            $rateWithSettlement = $this->calculateTerRateByCategory($category, $combinedGross);
-            $rateWithoutSettlement = $this->calculateTerRateByCategory($category, $baselineGross);
-            $terRatePercent = round($rateWithSettlement * 100, 4);
-            $taxWithSettlement = round($combinedGross * $rateWithSettlement, 2);
-            $taxWithoutSettlement = round($baselineGross * $rateWithoutSettlement, 2);
-        }
-
-        $incrementalPph = max(
-            0,
-            round($taxWithSettlement - $taxWithoutSettlement, 2)
-        );
-        $incrementalPph = min(max(0, $settlementGross), $incrementalPph);
-
-        return [
-            'pph21_amount' => round($incrementalPph, 2),
-            'net_amount' => round(max(0, $settlementGross - $incrementalPph), 2),
-            'tax_period' => $period,
-            'taxable_gross_basis' => round($combinedGross, 2),
-            'ter_rate' => $terRatePercent,
-        ];
+        return app(\App\Services\MaternityLeaveSettlementService::class)
+            ->calculateTaxPreview($settlement, Carbon::parse($paymentDate));
     }
 
     private function terCategories(): array

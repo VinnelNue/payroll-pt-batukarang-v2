@@ -882,6 +882,9 @@ Route::middleware(['auth'])->group(function () {
 
             Route::delete('maternity/{maternityCase}', [MaternityLeaveController::class, 'destroy'])
                 ->name('maternity.destroy');
+
+            Route::post('maternity/settlements/{settlement}/schedule', [MaternityLeaveController::class, 'scheduleSettlementPayment'])
+                ->name('maternity.settlements.schedule');
         });
 
     /*

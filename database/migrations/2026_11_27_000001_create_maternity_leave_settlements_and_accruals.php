@@ -34,6 +34,9 @@ return new class extends Migration
             $table->string('status', 30)->default('pending')->index(); // pending, paid, no_balance
             $table->decimal('gross_amount', 15, 2)->default(0);
             $table->decimal('pph21_amount', 15, 2)->default(0);
+            $table->decimal('other_deductions_amount', 15, 2)->default(0);
+            $table->decimal('bpjs_tk_amount', 15, 2)->default(0);
+            $table->decimal('bpjs_ks_amount', 15, 2)->default(0);
             $table->decimal('net_amount', 15, 2)->default(0);
             $table->char('tax_period', 7)->nullable()->index();
             $table->decimal('taxable_gross_basis', 15, 2)->default(0);
@@ -73,7 +76,13 @@ return new class extends Migration
             $table->unsignedTinyInteger('standard_work_days');
             $table->decimal('basic_salary', 15, 2)->default(0);
             $table->decimal('allowance', 15, 2)->default(0);
+            // amount/daily_rate represent NET entitlement after normal payroll deductions.
             $table->decimal('daily_rate', 15, 2)->default(0);
+            $table->decimal('gross_amount', 15, 2)->default(0);
+            $table->decimal('bpjs_tk_amount', 15, 2)->default(0);
+            $table->decimal('bpjs_ks_amount', 15, 2)->default(0);
+            $table->decimal('pph21_amount', 15, 2)->default(0);
+            $table->decimal('other_deductions_amount', 15, 2)->default(0);
             $table->decimal('amount', 15, 2)->default(0);
             $table->unsignedBigInteger('settlement_id')->nullable()->index();
             $table->string('status', 30)->default('accrued')->index(); // accrued, settlement_pending, paid

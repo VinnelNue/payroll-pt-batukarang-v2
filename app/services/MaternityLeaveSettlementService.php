@@ -2,13 +2,10 @@
 
 namespace App\Services;
 
-use App\Http\Controllers\PayrollController;
 use App\Models\MaternityLeaveAccrual;
 use App\Models\MaternityLeaveCase;
 use App\Models\MaternityLeaveSettlement;
-use Carbon\Carbon;
 use Carbon\CarbonInterface;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class MaternityLeaveSettlementService
@@ -19,8 +16,12 @@ class MaternityLeaveSettlementService
     }
 
     /**
-     * Called in the same transaction as HRD verification. The settlement is
-     * created immediately; this does not mean Finance has transferred money.
+     * Called in the same transaction as HRD verification. One pending
+     * settlement is created immediately, but it is not marked paid until
+     * Finance confirms the actual bank transfer.
+     *
+     * Accrual.amount is NET salary after source-month BPJS/PPh21 allocation.
+     * Consequently this service must never calculate or deduct a second tax.
      */
     public function createForVerifiedCase(
         MaternityLeaveCase $case,
@@ -38,21 +39,30 @@ class MaternityLeaveSettlementService
         }
 
         $accruals = $this->accrualService->accrueThroughVerification($case, $verifiedAt);
-        $gross = round((float) $accruals->sum('amount'), 2);
+        $gross = round((float) $accruals->sum('gross_amount'), 2);
+        $bpjsTk = round((float) $accruals->sum('bpjs_tk_amount'), 2);
+        $bpjsKs = round((float) $accruals->sum('bpjs_ks_amount'), 2);
+        $pph21 = round((float) $accruals->sum('pph21_amount'), 2);
+        $otherDeductions = round((float) $accruals->sum('other_deductions_amount'), 2);
+        $net = round((float) $accruals->sum('amount'), 2);
 
         $settlement = MaternityLeaveSettlement::query()->create([
             'maternity_case_id' => $case->id,
             'employee_id' => $case->employee_id,
-            'status' => $gross > 0 ? 'pending' : 'no_balance',
+            'status' => $net > 0 ? 'pending' : 'no_balance',
             'gross_amount' => $gross,
-            'pph21_amount' => 0,
-            'net_amount' => $gross,
-            'notes' => $gross > 0
-                ? 'Dibuat otomatis ketika HRD memverifikasi dokumen CM.'
-                : 'Tidak ada saldo CM yang perlu dibayar melalui settlement; hari yang sudah masuk payroll reguler tidak dihitung ulang.',
+            'bpjs_tk_amount' => $bpjsTk,
+            'bpjs_ks_amount' => $bpjsKs,
+            'pph21_amount' => $pph21,
+            'other_deductions_amount' => $otherDeductions,
+            'net_amount' => $net,
+            'taxable_gross_basis' => $gross,
+            'notes' => $net > 0
+                ? 'Saldo settlement merupakan akumulasi gaji bersih CM. BPJS dan PPh21 telah dialokasikan pada payroll sumber (atau estimasi sumber untuk bulan tanpa payroll) dan tidak dipotong ulang saat transfer.'
+                : 'Tidak ada saldo neto CM yang perlu dibayar melalui settlement.',
         ]);
 
-        if ($accruals->isNotEmpty() && $gross > 0) {
+        if ($accruals->isNotEmpty() && $net > 0) {
             MaternityLeaveAccrual::query()
                 ->whereIn('id', $accruals->pluck('id'))
                 ->whereNull('settlement_id')
@@ -63,30 +73,48 @@ class MaternityLeaveSettlementService
                 ]);
         }
 
-        if ($gross <= 0) {
-            // No transfer is required when there is no accrued amount.
-            $case->forceFill(['released_at' => now()])->save();
-        }
+        // A zero-balance case has no bank transfer. Keep released_at NULL;
+        // that timestamp is reserved for Finance's actual payment confirmation.
 
         return $settlement->fresh();
     }
 
+    /**
+     * Finance preview confirms the already-net source-month breakdown.
+     * Payment date is recorded for audit only; no new PPh21 is computed.
+     *
+     * @return array{gross_amount:float,bpjs_tk_amount:float,bpjs_ks_amount:float,pph21_amount:float,other_deductions_amount:float,net_amount:float,tax_period:?string,taxable_gross_basis:float,ter_rate:?float}
+     */
     public function calculateTaxPreview(
         MaternityLeaveSettlement $settlement,
         CarbonInterface $paymentDate
     ): array {
         if ($settlement->status !== 'pending') {
             throw ValidationException::withMessages([
-                'settlement' => 'Hanya settlement berstatus pending yang dapat dihitung pajaknya.',
+                'settlement' => 'Hanya settlement berstatus pending yang dapat divalidasi Keuangan.',
             ]);
         }
 
-        return app(PayrollController::class)->calculateMaternitySettlementTax(
-            (int) $settlement->employee_id,
-            (float) $settlement->gross_amount,
-            Carbon::parse($paymentDate)->toDateString(),
-            (int) $settlement->id
-        );
+        $accruals = $settlement->accruals()->get([
+            'gross_amount',
+            'bpjs_tk_amount',
+            'bpjs_ks_amount',
+            'pph21_amount',
+            'other_deductions_amount',
+            'amount',
+        ]);
+
+        return [
+            'gross_amount' => round((float) $accruals->sum('gross_amount'), 2),
+            'bpjs_tk_amount' => round((float) $accruals->sum('bpjs_tk_amount'), 2),
+            'bpjs_ks_amount' => round((float) $accruals->sum('bpjs_ks_amount'), 2),
+            'pph21_amount' => round((float) $accruals->sum('pph21_amount'), 2),
+            'other_deductions_amount' => round((float) $accruals->sum('other_deductions_amount'), 2),
+            'net_amount' => round((float) $accruals->sum('amount'), 2),
+            'tax_period' => null,
+            'taxable_gross_basis' => round((float) $accruals->sum('gross_amount'), 2),
+            'ter_rate' => null,
+        ];
     }
 
     public function markAccrualsPaid(MaternityLeaveSettlement $settlement): void

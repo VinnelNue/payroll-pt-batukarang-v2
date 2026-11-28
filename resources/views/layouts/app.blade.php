@@ -171,6 +171,26 @@
                 </a>
             </div>
 
+                        {{-- CUTI MELAHIRKAN --}}
+            @if(Auth::check() && in_array(Auth::user()->role, [
+                'hrd',
+                'head_hrd',
+                'kepala_hrd',
+                'manager_keuangan',
+                'super_admin',
+            ], true))
+
+                <a href="{{ route('payrolls.local.maternity.index') }}"
+                class="nav-link-custom mt-1 {{ request()->routeIs('payrolls.local.maternity.*') ? 'active' : '' }}"
+                title="Cuti Melahirkan">
+
+                    <i class="fa-solid fa-calendar-check"></i>
+                    <span>Cuti Melahirkan (CM)</span>
+
+                </a>
+
+            @endif
+
             {{-- PPH 21 & BPJS MASTER --}}
             @if(Auth::check() && Auth::user()->role === 'manager_keuangan')
                 <a href="{{ route('tax-bpjs.index') }}"

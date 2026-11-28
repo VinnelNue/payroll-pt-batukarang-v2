@@ -1525,10 +1525,10 @@ $tableColspan =
                                 | REKAP ABSENSI
                                 |--------------------------------------------------------------------------
                                 */
-
                                 $presentDays = 0.0;
                                 $unpaidDays = 0.0;
                                 $paidAbsenceDays = 0.0;
+                                $maternityLeaveDays = 0.0;
                                 $normativeDays = 0.0;
                                 $holidayDays = 0.0;
                                 $currentUnpaidDays = 0.0;
@@ -1667,26 +1667,27 @@ $tableColspan =
                                             }
 
                                             break;
-
-
                                         case 'SKD':
                                         case 'C':
-                                        case 'CM':
                                         case 'M/HB':
 
+                                            // CM has its own summary column; do not classify it as paid absence.
                                             $paidAbsenceDays += 1;
 
-
-                                            if (
-                                                $status === 'CM'
-                                                ||
-                                                $status === 'M/HB'
-                                            ) {
-
+                                            if ($status === 'M/HB') {
                                                 $normativeDays += 1;
                                             }
 
                                             break;
+
+                                        case 'CM':
+
+                                            // CM remains a distinct normative day and still counts as a wage entitlement.
+                                            $maternityLeaveDays += 1;
+                                            $normativeDays += 1;
+
+                                            break;
+
 
 
                                         case 'HB':
@@ -1704,16 +1705,17 @@ $tableColspan =
                                     }
 
                                 }
-
-
                                 $totalAttendanceDays =
                                     $presentDays
                                     + $unpaidDays
-                                    + $paidAbsenceDays;
+                                    + $paidAbsenceDays
+                                    + $maternityLeaveDays;
 
+                                // CM tetap termasuk hak upah, meskipun nettonya ditahan dalam accrual.
                                 $paidDays =
                                     $presentDays
-                                    + $paidAbsenceDays;
+                                    + $paidAbsenceDays
+                                    + $maternityLeaveDays;
 
 
                                 /*
@@ -3084,6 +3086,7 @@ function recalculateSummary(selectEl) {
     let present = 0;
     let unpaid = 0;
     let paid = 0;
+    let maternity = 0;
     let paidDays = 0;
     let holiday = 0;
     let normative = 0;
@@ -3191,12 +3194,18 @@ function recalculateSummary(selectEl) {
         | ABSEN DIBAYAR
         |--------------------------------------------------------------------------
         */
+        else if (status === 'CM') {
+
+            // CM has a dedicated column, not the paid-absence category.
+            maternity += 1;
+            normative += 1;
+
+        }
 
         else if (
             [
                 'SKD',
                 'C',
-                'CM',
                 'M/HB',
                 'HB'
             ].includes(status)
@@ -3204,35 +3213,25 @@ function recalculateSummary(selectEl) {
 
             paid += 1;
 
-
-            if (
-                status === 'CM'
-                ||
-                status === 'M/HB'
-            ) {
-
+            if (status === 'M/HB') {
                 normative += 1;
-
             }
 
-
             if (status === 'HB') {
-
                 holiday += 1;
-
             }
 
         }
 
     });
-
-
     const total =
         present
         + unpaid
-        + paid;
+        + paid
+        + maternity;
 
-    paidDays = present + paid;
+    // CM tetap dihitung sebagai hari dengan hak upah, tetapi bukan absen dibayar.
+    paidDays = present + paid + maternity;
 
     const set =
         (

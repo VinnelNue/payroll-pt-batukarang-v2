@@ -20,6 +20,11 @@ class MaternityLeaveAccrual extends Model
         'basic_salary',
         'allowance',
         'daily_rate',
+        'gross_amount',
+        'bpjs_tk_amount',
+        'bpjs_ks_amount',
+        'pph21_amount',
+        'other_deductions_amount',
         'amount',
         'settlement_id',
         'status',
@@ -31,6 +36,11 @@ class MaternityLeaveAccrual extends Model
         'basic_salary' => 'decimal:2',
         'allowance' => 'decimal:2',
         'daily_rate' => 'decimal:2',
+        'gross_amount' => 'decimal:2',
+        'bpjs_tk_amount' => 'decimal:2',
+        'bpjs_ks_amount' => 'decimal:2',
+        'pph21_amount' => 'decimal:2',
+        'other_deductions_amount' => 'decimal:2',
         'amount' => 'decimal:2',
     ];
 

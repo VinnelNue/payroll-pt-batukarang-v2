@@ -33,6 +33,14 @@ class MaternityLeaveController extends Controller
         'super_admin',
     ];
 
+    // Hanya Head HRD yang menetapkan tanggal rencana pencairan CM.
+    // Super admin tetap memiliki akses untuk kebutuhan administrasi.
+    private const PAYMENT_SCHEDULER_ROLES = [
+        'head_hrd',
+        'kepala_hrd',
+        'super_admin',
+    ];
+
     private function authorizeManagement(): void
     {
         abort_unless(
@@ -45,6 +53,14 @@ class MaternityLeaveController extends Controller
     {
         abort_unless(
             in_array((string) (Auth::user()->role ?? ''), self::FINANCE_ROLES, true),
+            403
+        );
+    }
+
+    private function authorizePaymentScheduling(): void
+    {
+        abort_unless(
+            in_array((string) (Auth::user()->role ?? ''), self::PAYMENT_SCHEDULER_ROLES, true),
             403
         );
     }
@@ -66,6 +82,7 @@ class MaternityLeaveController extends Controller
         $role = (string) (Auth::user()->role ?? '');
         $canManageMaternity = in_array($role, self::MANAGEMENT_ROLES, true);
         $canManagePayments = in_array($role, self::FINANCE_ROLES, true);
+        $canSchedulePayments = in_array($role, self::PAYMENT_SCHEDULER_ROLES, true);
 
         $cases = MaternityLeaveCase::query()
             ->with([
@@ -108,7 +125,7 @@ class MaternityLeaveController extends Controller
             ->get(['id_employee', 'full_name', 'address_ktp']) : collect();
 
         return view('payrolls.local.maternity.index', compact(
-            'cases', 'employees', 'canManageMaternity', 'canManagePayments'
+            'cases', 'employees', 'canManageMaternity', 'canManagePayments', 'canSchedulePayments'
         ));
     }
 
@@ -146,14 +163,24 @@ class MaternityLeaveController extends Controller
             // held. HRD must re-submit the document on that case, not create
             // another case and leave the first hold orphaned.
             $openCaseExists = MaternityLeaveCase::query()
+                ->with('settlement')
                 ->where('employee_id', $validated['employee_id'])
                 ->whereNull('released_at')
                 ->lockForUpdate()
-                ->first();
+                ->get()
+                ->first(function (MaternityLeaveCase $existingCase): bool {
+                    // A verified case with no balance is complete only after
+                    // its scheduled CM dates have ended. It has no payment, so
+                    // released_at deliberately remains NULL.
+                    return !(
+                        $existingCase->settlement?->status === 'no_balance'
+                        && $existingCase->leaveEndDate()->lt(Carbon::today())
+                    );
+                });
 
             if ($openCaseExists) {
                 throw ValidationException::withMessages([
-                    'employee_id' => 'Karyawan masih memiliki kasus CM yang belum selesai atau saldo yang belum dilepas. Gunakan kasus CM yang sudah ada untuk melanjutkan verifikasi.',
+                    'employee_id' => 'Karyawan masih memiliki kasus CM yang belum selesai atau saldo yang belum dibayar. Gunakan kasus CM yang sudah ada untuk melanjutkan proses.',
                 ]);
             }
 
@@ -748,21 +775,25 @@ class MaternityLeaveController extends Controller
 
         $message = $settlement->status === 'no_balance'
             ? 'Dokumen CM diverifikasi. Tidak ada saldo CM tertahan yang perlu dibayar melalui settlement; hari yang sudah masuk payroll reguler tetap dibayar melalui payroll tersebut.'
-            : 'Dokumen CM diverifikasi. Settlement langsung dibuat sebesar Rp '
-                . number_format((float) $settlement->gross_amount, 0, ',', '.')
-                . '. Keuangan dapat menghitung PPh21 dan mengonfirmasi transfer.';
+            : 'Dokumen CM diverifikasi. Settlement saldo gaji bersih langsung dibuat sebesar Rp '
+                . number_format((float) $settlement->net_amount, 0, ',', '.')
+                . '. Keuangan dapat memvalidasi rincian saldo dan mengonfirmasi transfer.';
 
         return redirect()
             ->route('payrolls.local.maternity.index')
             ->with('success', $message);
     }
 
-    public function previewSettlementTax(Request $request, MaternityLeaveSettlement $settlement)
+    /**
+     * Head HRD menentukan tanggal rencana pencairan. Aksi ini hanya
+     * menjadwalkan pembayaran; tidak mengirim uang dan tidak melepas settlement.
+     */
+    public function scheduleSettlementPayment(Request $request, MaternityLeaveSettlement $settlement)
     {
-        $this->authorizeFinance();
+        $this->authorizePaymentScheduling();
 
         $validated = $request->validate([
-            'planned_payment_date' => ['required', 'date', 'before_or_equal:today'],
+            'planned_payment_date' => ['required', 'date', 'after_or_equal:today'],
         ]);
 
         DB::transaction(function () use ($settlement, $validated): void {
@@ -771,26 +802,67 @@ class MaternityLeaveController extends Controller
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            abort_unless($lockedSettlement->status === 'pending', 409, 'Settlement ini tidak lagi menunggu pembayaran.');
+            abort_unless(
+                $lockedSettlement->status === 'pending',
+                409,
+                'Tanggal pencairan hanya dapat diatur untuk settlement yang masih pending.'
+            );
 
-            $paymentDate = Carbon::parse($validated['planned_payment_date'])->startOfDay();
-            $preview = app(MaternityLeaveSettlementService::class)
-                ->calculateTaxPreview($lockedSettlement, $paymentDate);
+            $plannedDate = Carbon::parse($validated['planned_payment_date'])->startOfDay();
 
             $lockedSettlement->update([
-                'pph21_amount' => $preview['pph21_amount'],
-                'net_amount' => $preview['net_amount'],
-                'tax_period' => $preview['tax_period'],
-                'taxable_gross_basis' => $preview['taxable_gross_basis'],
-                'ter_rate' => $preview['ter_rate'],
-                'tax_calculated_at' => now(),
-                'planned_payment_date' => $paymentDate->toDateString(),
+                'planned_payment_date' => $plannedDate->toDateString(),
+                'payment_scheduled_by' => Auth::id(),
+                'payment_scheduled_at' => now(),
+                // Jadwal berubah, jadi Finance wajib melakukan validasi ulang.
+                'tax_calculated_at' => null,
+                'tax_period' => null,
             ]);
         });
 
         return redirect()
             ->route('payrolls.local.maternity.index')
-            ->with('success', 'PPh21 settlement berhasil dihitung. Transfer sesuai nominal bersih yang ditampilkan. Jika tanggal transfer berubah bulan, hitung ulang pajaknya.');
+            ->with('success', 'Tanggal rencana pencairan CM berhasil ditetapkan oleh Head HRD. Keuangan dapat memvalidasi saldo dan melakukan transfer pada atau setelah tanggal tersebut.');
+    }
+
+    public function previewSettlementTax(Request $request, MaternityLeaveSettlement $settlement)
+    {
+        $this->authorizeFinance();
+
+        DB::transaction(function () use ($settlement): void {
+            $lockedSettlement = MaternityLeaveSettlement::query()
+                ->whereKey($settlement->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            abort_unless($lockedSettlement->status === 'pending', 409, 'Settlement ini tidak lagi menunggu pembayaran.');
+            abort_unless(
+                $lockedSettlement->planned_payment_date,
+                422,
+                'Head HRD belum menetapkan tanggal rencana pencairan.'
+            );
+
+            $paymentDate = Carbon::parse($lockedSettlement->planned_payment_date)->startOfDay();
+            $preview = app(MaternityLeaveSettlementService::class)
+                ->calculateTaxPreview($lockedSettlement, $paymentDate);
+
+            $lockedSettlement->update([
+                'gross_amount' => $preview['gross_amount'],
+                'bpjs_tk_amount' => $preview['bpjs_tk_amount'],
+                'bpjs_ks_amount' => $preview['bpjs_ks_amount'],
+                'pph21_amount' => $preview['pph21_amount'],
+                'other_deductions_amount' => $preview['other_deductions_amount'],
+                'net_amount' => $preview['net_amount'],
+                'tax_period' => null,
+                'taxable_gross_basis' => $preview['taxable_gross_basis'],
+                'ter_rate' => null,
+                'tax_calculated_at' => now(),
+            ]);
+        });
+
+        return redirect()
+            ->route('payrolls.local.maternity.index')
+            ->with('success', 'Rincian saldo neto CM berhasil divalidasi sesuai jadwal Head HRD. BPJS dan PPh21 sudah dialokasikan pada payroll sumber sehingga tidak dipotong ulang saat transfer.');
     }
 
     public function downloadSettlementProof(MaternityLeaveSettlement $settlement): StreamedResponse
@@ -832,11 +904,16 @@ class MaternityLeaveController extends Controller
 
                 abort_unless($lockedSettlement->status === 'pending', 409, 'Settlement sudah diproses atau tidak menunggu pembayaran.');
                 abort_unless(
-                    $lockedSettlement->tax_calculated_at
-                    && $lockedSettlement->tax_period === $paymentDate->format('Y-m')
-                    && $lockedSettlement->planned_payment_date === $paymentDate->toDateString(),
+                    $lockedSettlement->tax_calculated_at && $lockedSettlement->planned_payment_date,
                     422,
-                    'Hitung PPh21 settlement kembali menggunakan tanggal transfer yang persis sama sebelum konfirmasi.'
+                    'Finance wajib memvalidasi rincian saldo setelah Head HRD menetapkan tanggal pencairan.'
+                );
+
+                $plannedPaymentDate = Carbon::parse($lockedSettlement->planned_payment_date)->startOfDay();
+                abort_if(
+                    $paymentDate->lt($plannedPaymentDate),
+                    422,
+                    'Transfer tidak dapat dicatat sebelum tanggal yang ditetapkan Head HRD.'
                 );
 
                 $expectedNet = (float) $lockedSettlement->net_amount;

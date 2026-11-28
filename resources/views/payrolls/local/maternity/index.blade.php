@@ -190,7 +190,7 @@
 
                             <th>Status</th>
 
-                            <th class="text-end">Bruto Settlement</th>
+                            <th class="text-end">Saldo Neto CM</th>
 
                             <th>Status Settlement / Transfer</th>
 
@@ -208,7 +208,7 @@
 
                                 $settlement = $case->settlement;
                                 $legacyHeldTotal = (float) ($case->legacy_held_total ?? $case->payrolls->sum('maternity_hold_amount'));
-                                $settlementGross = (float) ($settlement?->gross_amount ?? $legacyHeldTotal);
+                                $settlementNet = (float) ($settlement?->net_amount ?? $legacyHeldTotal);
                                 $settlementStatus = $settlement?->status ?? 'not_created';
 
                                 $hasPayrollImpact = $case->payrolls->contains(function ($payroll) {
@@ -292,16 +292,19 @@
 
                                 </td>
 
-                                <td class="text-end text-nowrap">Rp {{ number_format($settlementGross, 0, ',', '.') }}</td>
+                                <td class="text-end text-nowrap">Rp {{ number_format($settlementNet, 0, ',', '.') }}</td>
 
                                 <td class="text-nowrap">
                                     @if($settlementStatus === 'pending')
                                         <span class="badge text-bg-warning">Menunggu transfer</span>
                                         @if($settlement->tax_calculated_at)
-                                            <div class="small text-muted">PPh21: Rp {{ number_format((float) $settlement->pph21_amount, 0, ',', '.') }}</div>
-                                            <div class="small fw-semibold">Neto: Rp {{ number_format((float) $settlement->net_amount, 0, ',', '.') }}</div>
+                                            <div class="small text-muted">BPJS TK: Rp {{ number_format((float) $settlement->bpjs_tk_amount, 0, ',', '.') }}</div>
+                                            <div class="small text-muted">BPJS KS: Rp {{ number_format((float) $settlement->bpjs_ks_amount, 0, ',', '.') }}</div>
+                                            <div class="small text-muted">PPh21 sumber: Rp {{ number_format((float) $settlement->pph21_amount, 0, ',', '.') }}</div>
+                                            <div class="small text-muted">Potongan lain: Rp {{ number_format((float) $settlement->other_deductions_amount, 0, ',', '.') }}</div>
+                                            <div class="small fw-semibold">Saldo neto: Rp {{ number_format((float) $settlement->net_amount, 0, ',', '.') }}</div>
                                         @else
-                                            <div class="small text-muted">PPh21 belum dihitung Keuangan</div>
+                                            <div class="small text-muted">Rincian neto menunggu validasi Keuangan</div>
                                         @endif
                                     @elseif($settlementStatus === 'paid')
                                         <span class="badge text-bg-success">LUNAS</span>
@@ -499,49 +502,85 @@
 
 
 
+                                    @if($canSchedulePayments && $settlement && $settlement->status === 'pending')
+                                        <div class="border rounded-3 p-2 mt-2">
+                                            <div class="fw-semibold small mb-1">Jadwal pencairan — Head HRD</div>
+                                            @if($settlement->planned_payment_date)
+                                                <div class="small text-muted mb-2">
+                                                    Tanggal rencana saat ini: <strong>{{ $settlement->planned_payment_date->format('d/m/Y') }}</strong>
+                                                    @if($settlement->payment_scheduled_by)
+                                                        <span class="d-block">Ditetapkan oleh user #{{ $settlement->payment_scheduled_by }} pada {{ optional($settlement->payment_scheduled_at)->format('d/m/Y H:i') }}</span>
+                                                    @endif
+                                                </div>
+                                            @else
+                                                <div class="small text-warning mb-2">Tanggal pencairan belum ditentukan. Finance belum dapat memvalidasi proses transfer.</div>
+                                            @endif
+                                            <form method="POST" action="{{ route('payrolls.local.maternity.settlements.schedule', $settlement) }}" class="row g-2">
+                                                @csrf
+                                                <div class="col-md-6">
+                                                    <label class="form-label small mb-1">Tentukan tanggal rencana pencairan</label>
+                                                    <input type="date" name="planned_payment_date" class="form-control form-control-sm" value="{{ optional($settlement->planned_payment_date)->format('Y-m-d') }}" min="{{ now()->toDateString() }}" required>
+                                                </div>
+                                                <div class="col-md-6 d-flex align-items-end">
+                                                    <button type="submit" class="btn btn-outline-primary btn-sm w-100">Simpan Jadwal Pencairan</button>
+                                                </div>
+                                            </form>
+                                            <div class="small text-muted mt-2">Head HRD hanya menetapkan jadwal. Transfer dan konfirmasi pembayaran tetap menjadi kewenangan Finance.</div>
+                                        </div>
+                                    @endif
+
                                     @if($canManagePayments && $settlement && $settlement->status === 'pending')
                                         <div class="border rounded-3 p-2 mt-2">
                                             <div class="fw-semibold small mb-1">Proses transfer Keuangan</div>
-                                            <div class="small text-muted mb-2">Bruto: Rp {{ number_format((float) $settlement->gross_amount, 0, ',', '.') }}</div>
-                                            <div class="small text-warning mb-2">Preview PPh21 memakai masa pajak tanggal transfer. Pastikan Finance/Tax sudah menetapkan bahwa gaji CM yang ditahan belum terutang sebelum verifikasi.</div>
-                                            <form method="POST" action="{{ route('payrolls.local.maternity.settlements.preview-tax', $settlement) }}" class="row g-2 mb-2">
-                                                @csrf
-                                                <div class="col-md-6">
-                                                    <label class="form-label small mb-1">Tanggal rencana transfer</label>
-                                                    <input type="date" name="planned_payment_date" class="form-control form-control-sm" value="{{ optional($settlement->planned_payment_date)->format('Y-m-d') ?? now()->toDateString() }}" max="{{ now()->toDateString() }}" required>
-                                                </div>
-                                                <div class="col-md-6 d-flex align-items-end">
-                                                    <button type="submit" class="btn btn-outline-primary btn-sm w-100">Hitung PPh21 & Neto</button>
-                                                </div>
-                                            </form>
-                                            @if($settlement->tax_calculated_at)
-                                                <div class="small mb-2">
-                                                    <div>PPh21: <strong>Rp {{ number_format((float) $settlement->pph21_amount, 0, ',', '.') }}</strong></div>
-                                                    <div>Net transfer: <strong class="text-success">Rp {{ number_format((float) $settlement->net_amount, 0, ',', '.') }}</strong></div>
-                                                    <div class="text-muted">Masa pajak {{ $settlement->tax_period }} · Basis bruto {{ number_format((float) $settlement->taxable_gross_basis, 0, ',', '.') }}</div>
-                                                </div>
-                                                <form method="POST" action="{{ route('payrolls.local.maternity.settlements.paid', $settlement) }}" enctype="multipart/form-data" class="row g-2">
+                                            <div class="small text-muted mb-2">Basis bruto CM: Rp {{ number_format((float) $settlement->gross_amount, 0, ',', '.') }}</div>
+                                            <div class="small text-muted">BPJS TK teralokasi: Rp {{ number_format((float) $settlement->bpjs_tk_amount, 0, ',', '.') }}</div>
+                                            <div class="small text-muted">BPJS KS teralokasi: Rp {{ number_format((float) $settlement->bpjs_ks_amount, 0, ',', '.') }}</div>
+                                            <div class="small text-muted">PPh21 teralokasi: Rp {{ number_format((float) $settlement->pph21_amount, 0, ',', '.') }}</div>
+                                            <div class="small text-muted mb-2">Potongan lain teralokasi: Rp {{ number_format((float) $settlement->other_deductions_amount, 0, ',', '.') }}</div>
+                                            <div class="small text-warning mb-2">Saldo settlement sudah berupa gaji bersih. BPJS dan PPh21 berasal dari payroll bulan CM (atau estimasi Contract History bila payroll belum ada) dan tidak dipotong ulang saat transfer.</div>
+
+                                            @if(!$settlement->planned_payment_date)
+                                                <div class="alert alert-warning py-2 small mb-0">Menunggu Head HRD menetapkan tanggal pencairan.</div>
+                                            @else
+                                                <div class="small mb-2">Jadwal dari Head HRD: <strong>{{ $settlement->planned_payment_date->format('d/m/Y') }}</strong></div>
+                                                <form method="POST" action="{{ route('payrolls.local.maternity.settlements.preview-tax', $settlement) }}" class="mb-2">
                                                     @csrf
-                                                    <div class="col-md-5">
-                                                        <label class="form-label small mb-1">Tanggal transfer aktual</label>
-                                                        <input type="date" name="payment_date" class="form-control form-control-sm" value="{{ optional($settlement->planned_payment_date)->format('Y-m-d') }}" max="{{ now()->toDateString() }}" required>
-                                                    </div>
-                                                    <div class="col-md-7">
-                                                        <label class="form-label small mb-1">Nomor referensi transfer</label>
-                                                        <input type="text" name="transfer_reference" class="form-control form-control-sm" maxlength="120" required>
-                                                    </div>
-                                                    <div class="col-md-6">
-                                                        <label class="form-label small mb-1">Nominal bersih yang ditransfer</label>
-                                                        <input type="number" name="actual_net_amount" class="form-control form-control-sm" min="0" step="0.01" value="{{ number_format((float) $settlement->net_amount, 2, '.', '') }}" required>
-                                                    </div>
-                                                    <div class="col-md-6">
-                                                        <label class="form-label small mb-1">Bukti transfer (PDF/JPG/PNG)</label>
-                                                        <input type="file" name="payment_proof" class="form-control form-control-sm" accept=".pdf,.jpg,.jpeg,.png" required>
-                                                    </div>
-                                                    <div class="col-12 text-end">
-                                                        <button type="submit" class="btn btn-success btn-sm" onclick="return confirm('Konfirmasi bahwa transfer sebesar nominal bersih di atas benar-benar sudah dilakukan?')">Konfirmasi transfer lunas</button>
-                                                    </div>
+                                                    <button type="submit" class="btn btn-outline-primary btn-sm w-100">Validasi Rincian Neto</button>
                                                 </form>
+
+                                                @if($settlement->tax_calculated_at)
+                                                    <div class="small mb-2">
+                                                        <div>Saldo neto siap transfer: <strong class="text-success">Rp {{ number_format((float) $settlement->net_amount, 0, ',', '.') }}</strong></div>
+                                                        <div class="text-muted">Rincian divalidasi: {{ optional($settlement->tax_calculated_at)->format('d/m/Y H:i') }}</div>
+                                                    </div>
+
+                                                    @if(now()->toDateString() >= $settlement->planned_payment_date->format('Y-m-d'))
+                                                        <form method="POST" action="{{ route('payrolls.local.maternity.settlements.paid', $settlement) }}" enctype="multipart/form-data" class="row g-2">
+                                                            @csrf
+                                                            <div class="col-md-5">
+                                                                <label class="form-label small mb-1">Tanggal transfer aktual</label>
+                                                                <input type="date" name="payment_date" class="form-control form-control-sm" value="{{ now()->toDateString() }}" min="{{ $settlement->planned_payment_date->format('Y-m-d') }}" max="{{ now()->toDateString() }}" required>
+                                                            </div>
+                                                            <div class="col-md-7">
+                                                                <label class="form-label small mb-1">Nomor referensi transfer</label>
+                                                                <input type="text" name="transfer_reference" class="form-control form-control-sm" maxlength="120" required>
+                                                            </div>
+                                                            <div class="col-md-6">
+                                                                <label class="form-label small mb-1">Nominal bersih yang ditransfer</label>
+                                                                <input type="number" name="actual_net_amount" class="form-control form-control-sm" min="0" step="0.01" value="{{ number_format((float) $settlement->net_amount, 2, '.', '') }}" required>
+                                                            </div>
+                                                            <div class="col-md-6">
+                                                                <label class="form-label small mb-1">Bukti transfer (PDF/JPG/PNG)</label>
+                                                                <input type="file" name="payment_proof" class="form-control form-control-sm" accept=".pdf,.jpg,.jpeg,.png" required>
+                                                            </div>
+                                                            <div class="col-12 text-end">
+                                                                <button type="submit" class="btn btn-success btn-sm" onclick="return confirm('Konfirmasi bahwa transfer sebesar nominal bersih di atas benar-benar sudah dilakukan?')">Konfirmasi transfer lunas</button>
+                                                            </div>
+                                                        </form>
+                                                    @else
+                                                        <div class="alert alert-info py-2 small mb-0">Transfer baru dapat dicatat mulai {{ $settlement->planned_payment_date->format('d/m/Y') }}. Finance masih dapat memvalidasi nominal terlebih dahulu.</div>
+                                                    @endif
+                                                @endif
                                             @endif
                                         </div>
                                     @elseif($canManagePayments && $settlement && $settlement->status === 'paid')
@@ -601,7 +640,7 @@
 
         <br><br>
 
-        <strong>Alur pembayaran:</strong> sebelum verifikasi HRD, hak gaji CM yang telah diperoleh ditahan dalam payroll. Saat HRD memverifikasi dokumen, sistem langsung membuat satu settlement dari hari kerja CM sebelum tanggal verifikasi. Keuangan menghitung PPh21 pada masa pajak transfer, lalu mengonfirmasi pembayaran dengan referensi dan bukti transfer. Hari CM setelah tanggal verifikasi dibayarkan melalui payroll normal.
+        <strong>Alur pembayaran:</strong> payroll menghitung gaji normal beserta BPJS dan PPh21, lalu menahan bagian gaji bersih yang terkait hari kerja CM. Saldo bersih tersebut diakumulasikan dari bulan ke bulan. Saat HRD memverifikasi dokumen, sistem langsung membuat satu settlement dari saldo neto CM yang sudah diperoleh. Keuangan memvalidasi rincian saldo lalu mengonfirmasi transfer dengan referensi dan bukti. BPJS/PPh21 yang sudah dialokasikan pada payroll sumber tidak dipotong ulang saat transfer. Hari CM setelah tanggal verifikasi dibayarkan melalui payroll normal.
 
     </div>
 
