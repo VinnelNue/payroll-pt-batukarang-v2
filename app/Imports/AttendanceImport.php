@@ -528,6 +528,10 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                 $resolvedRows = [];
 
+                // Union tanggal yang benar-benar ada di file import (termasuk ZIP).
+                // Jangan menganggap tanggal lain dalam bulan ini sudah di-import.
+                $importedDateSet = [];
+
                 $resolvedRawLogs = [];
 
                 $resolvedEmployeeIds = [];
@@ -621,6 +625,8 @@ class AttendanceImport implements ToCollection, WithHeadingRow
                             continue;
 
                         }
+
+                        $importedDateSet[$dateString] = true;
 
                         $history = self::findHistoryForDate($candidateHistories, $dateString);
 
@@ -802,13 +808,28 @@ class AttendanceImport implements ToCollection, WithHeadingRow
                         }
                     }
 
-                    $existingPunchLogs = FingerprintLog::query()
-                        ->whereIn('employee_id', array_values($resolvedEmployeeIds))
-                        ->whereBetween('scan_at', [
-                            $periodStartString . ' 00:00:00',
-                            $periodEndString . ' 23:59:59',
-                        ])
-                        ->get(['employee_id', 'scan_at']);
+                    // Import hanya boleh memakai raw log lama yang masih berada di
+                    // rentang tanggal upload saat ini. Raw log di luar rentang ZIP
+                    // tidak boleh membuat attendance_records ikut terbentuk.
+                    $importedDates = array_keys($importedDateSet);
+                    sort($importedDates);
+
+                    $existingPunchLogs = collect();
+                    $importStart = null;
+                    $importEnd = null;
+
+                    if ($importedDates !== []) {
+                        $importStart = Carbon::createFromFormat('!Y-m-d', $importedDates[0]);
+                        $importEnd = Carbon::createFromFormat('!Y-m-d', $importedDates[count($importedDates) - 1]);
+
+                        $existingPunchLogs = FingerprintLog::query()
+                            ->whereIn('employee_id', array_values($resolvedEmployeeIds))
+                            ->whereBetween('scan_at', [
+                                $importStart->toDateString() . ' 00:00:00',
+                                $importEnd->toDateString() . ' 23:59:59',
+                            ])
+                            ->get(['employee_id', 'scan_at']);
+                    }
 
                     foreach ($existingPunchLogs as $existingPunch) {
                         $rawEmployeeId = (int) $existingPunch->employee_id;
@@ -816,38 +837,44 @@ class AttendanceImport implements ToCollection, WithHeadingRow
                         $punchDates[$rawEmployeeId . '|' . $rawDate] = true;
                     }
 
-                    // Build satu status final per karyawan/tanggal.
+                    // Bangun status untuk seluruh hari di antara tanggal paling awal
+                    // dan paling akhir yang ditemukan di file/ZIP. Ini memungkinkan
+                    // Alpha untuk hari kerja tanpa scan DI DALAM rentang import,
+                    // tetapi tidak pernah menyentuh tanggal setelah rentang upload.
                     $resolvedRows = [];
-                    foreach ($resolvedEmployees as $employee) {
-                        $employeeId = (int) $employee->id_employee;
-                        $histories = $employee->contract?->histories ?? collect();
 
-                        for ($date = $periodStart->copy(); $date->lte($periodEnd); $date->addDay()) {
-                            $dateString = $date->format('Y-m-d');
+                    if ($importStart && $importEnd) {
+                        foreach ($resolvedEmployees as $employee) {
+                            $employeeId = (int) $employee->id_employee;
+                            $histories = $employee->contract?->histories ?? collect();
 
-                            if (ContractHistoryResolver::statusOnDate($histories, $date) !== 'covered') {
-                                continue;
+                            for ($date = $importStart->copy(); $date->lte($importEnd); $date->addDay()) {
+                                $dateString = $date->format('Y-m-d');
+
+                                if (ContractHistoryResolver::statusOnDate($histories, $date) !== 'covered') {
+                                    continue;
+                                }
+
+                                $hasPunch = isset($punchDates[$employeeId . '|' . $dateString]);
+                                $isNonWorkingDate = $date->isSunday() || isset($holidayDates[$dateString]);
+
+                                // Sunday/holiday boleh H bila ada scan nyata, tetapi tidak dibuat A.
+                                if ($isNonWorkingDate && !$hasPunch) {
+                                    continue;
+                                }
+
+                                // Hari ini dan tanggal masa depan belum boleh otomatis dianggap Alpha.
+                                if (!$hasPunch && $date->greaterThanOrEqualTo(Carbon::today())) {
+                                    continue;
+                                }
+
+                                $resolvedRows[] = [
+                                    'employee_id' => $employeeId,
+                                    'attendance_date' => $dateString,
+                                    'status' => $hasPunch ? 'H' : 'A',
+                                    'day' => (int) $date->format('d'),
+                                ];
                             }
-
-                            $hasPunch = isset($punchDates[$employeeId . '|' . $dateString]);
-                            $isNonWorkingDate = $date->isSunday() || isset($holidayDates[$dateString]);
-
-                            // Sunday/holiday boleh H bila ada scan nyata, tetapi tidak dibuat A.
-                            if ($isNonWorkingDate && !$hasPunch) {
-                                continue;
-                            }
-
-                            // Hari ini dan tanggal masa depan belum boleh otomatis dianggap Alpha.
-                            if (!$hasPunch && $date->greaterThanOrEqualTo(Carbon::today())) {
-                                continue;
-                            }
-
-                            $resolvedRows[] = [
-                                'employee_id' => $employeeId,
-                                'attendance_date' => $dateString,
-                                'status' => $hasPunch ? 'H' : 'A',
-                                'day' => (int) $date->format('d'),
-                            ];
                         }
                     }
                 }
@@ -959,19 +986,26 @@ class AttendanceImport implements ToCollection, WithHeadingRow
                     }
 
                     $status = strtoupper(trim((string) $row['status']));
+                    $currentStatus = strtoupper(trim((string) ($existing?->status ?? '')));
 
+                    // resolvedRows sekarang hanya berisi tanggal yang benar-benar
+                    // tercantum pada file import. Karena itu A pada tanggal tersebut
+                    // adalah hasil final hari itu dan boleh mengganti H cutoff_auto.
+                    // Tanggal lain di luar file tidak disentuh.
                     if ($status === 'A') {
                         $summary['auto_alpha']++;
                     }
 
-                    $currentStatus = strtoupper(trim((string) ($existing?->status ?? '')));
+                    $replacesCutoffAutoWithPunch =
+                        $existing
+                        && $existingSource === 'cutoff_auto'
+                        && $status === 'H';
 
-                    if ($existing && $currentStatus === $status) {
-
+                    // Walau status H sama, punch fingerprint nyata tetap menandai
+                    // record sebagai sumber fingerprint, bukan placeholder cutoff.
+                    if ($existing && $currentStatus === $status && !$replacesCutoffAutoWithPunch) {
                         $summary['unchanged']++;
-
                         continue;
-
                     }
 
                     if ($existing) {

@@ -745,7 +745,11 @@
                 $isHoliday =
                     $holidays->has($dateKey);
 
-                if ($isHoliday) {
+                $isAfterCutoff = (int) $date->format('d') >= (int) $cutoffDay;
+
+                if ($isAfterCutoff) {
+                    $dayBg = '#d9ead3';
+                } elseif ($isHoliday) {
                     $dayBg = '#ffff00';
                 } else {
                     $dayBg = '#ffffff';
@@ -1480,12 +1484,13 @@
                 )
 
                     @php
-                        $status =
-                            $attendance[
-                                $date->format('Y-m-d')
-                            ] ?? '-';
+                        $isAfterCutoff = (int) $date->format('d') >= (int) $cutoffDay;
 
-                        $statusBg = '#ffffff';
+                        // Tampilkan status AttendanceRecord untuk semua tanggal,
+                        // termasuk setelah cut-off. Warna hijau hanya penanda visual.
+                        $status = $attendance[$date->format('Y-m-d')] ?? '-';
+
+                        $statusBg = $isAfterCutoff ? '#d9ead3' : '#ffffff';
 
                         $statusColor =
                             match ($status) {

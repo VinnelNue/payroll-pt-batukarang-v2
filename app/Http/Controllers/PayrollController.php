@@ -3616,22 +3616,135 @@ class PayrollController extends Controller
     // LOCK / UNLOCK
     // ============================================================
 
+    /**
+     * Create replaceable default-H attendance rows for the post-cutoff
+     * working days. Existing attendance (manual, fingerprint, maternity,
+     * or otherwise) is deliberately preserved.
+     *
+     * These rows use source=cutoff_auto so later manual input and fingerprint
+     * imports can replace them without unlocking the payroll period.
+     */
+    private function generateCutoffAutoAttendance(
+        string $period,
+        int $cutoffDay
+    ): int {
+        $periodStart = Carbon::createFromFormat('!Y-m-d', $period . '-01')->startOfMonth();
+        $periodEnd = $periodStart->copy()->endOfMonth();
+        $cutoffDate = $periodStart->copy()->day($cutoffDay);
+
+        // Use the same eligible local employee scope as the payroll export.
+        // Do not limit this to employees who already have a payroll row:
+        // some eligible employees may not yet have a row in `payrolls`.
+        $employeesQuery = Employee::query()
+            ->with('contract.histories');
+
+        AttendanceEmployeeScope::applyPeriodEligibility($employeesQuery, $period);
+        AttendanceEmployeeScope::applyForPeriod($employeesQuery, 'local', $period);
+        $employees = $employeesQuery->get();
+
+        if ($employees->isEmpty()) {
+            return 0;
+        }
+
+        $employeeIds = $employees->pluck('id_employee')
+            ->map(static fn ($id): int => (int) $id)
+            ->filter(static fn (int $id): bool => $id > 0)
+            ->unique()
+            ->values()
+            ->all();
+
+        if ($employeeIds === []) {
+            return 0;
+        }
+
+        $holidayDates = Holiday::query()
+            ->where('is_active', true)
+            ->whereBetween('holiday_date', [
+                $cutoffDate->toDateString(),
+                $periodEnd->toDateString(),
+            ])
+            ->pluck('holiday_date')
+            ->map(static fn ($date): string => Carbon::parse($date)->toDateString())
+            ->flip()
+            ->all();
+
+        // Any existing row wins. Close must never replace a real/manual status.
+        $existingKeys = [];
+        $existingRecords = AttendanceRecord::query()
+            ->whereIn('employee_id', $employeeIds)
+            ->whereBetween('attendance_date', [
+                $cutoffDate->toDateString(),
+                $periodEnd->toDateString(),
+            ])
+            ->get(['employee_id', 'attendance_date']);
+
+        foreach ($existingRecords as $record) {
+            $dateString = Carbon::parse($record->attendance_date)->toDateString();
+            $existingKeys[(int) $record->employee_id . '|' . $dateString] = true;
+        }
+
+        $now = now();
+        $rows = [];
+
+        foreach ($employees as $employee) {
+            $employeeId = (int) $employee->id_employee;
+            $histories = $employee->contract?->histories ?? collect();
+
+            for ($date = $cutoffDate->copy(); $date->lte($periodEnd); $date->addDay()) {
+                $dateString = $date->toDateString();
+                $key = $employeeId . '|' . $dateString;
+
+                // Local payroll defaults are generated only for scheduled
+                // working days covered by a contract, never Sundays/holidays.
+                if ($date->isSunday() || isset($holidayDates[$dateString])) {
+                    continue;
+                }
+
+                if (ContractHistoryResolver::statusOnDate($histories, $date) !== 'covered') {
+                    continue;
+                }
+
+                if (isset($existingKeys[$key])) {
+                    continue;
+                }
+
+                $rows[] = [
+                    'employee_id' => $employeeId,
+                    'attendance_date' => $dateString,
+                    'status' => 'H',
+                    'source' => 'cutoff_auto',
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+
+                // Guard against duplicate employee/date entries in this batch.
+                $existingKeys[$key] = true;
+            }
+        }
+
+        $inserted = 0;
+        foreach (array_chunk($rows, 500) as $chunk) {
+            // INSERT IGNORE also protects against a concurrent attendance write
+            // when the employee/date unique key is present in the schema.
+            $inserted += AttendanceRecord::query()->insertOrIgnore($chunk);
+        }
+
+        return $inserted;
+    }
+
     public function lockCalculation(
         Request $request
     ) {
-
         abort_unless(
             $this->canManageCutoff(),
             403
         );
 
         $validated = $request->validate([
-
             'period' => [
                 'required',
                 'date_format:Y-m',
             ],
-
             'cutoff_day' => [
                 'required',
                 'integer',
@@ -3640,21 +3753,44 @@ class PayrollController extends Controller
             ],
         ]);
 
-        $period =
-            $validated['period'];
+        $period = $validated['period'];
+        $cutoffDay = (int) $validated['cutoff_day'];
 
-        $cutoffDay =
-            (int) $validated['cutoff_day'];
+        $generatedCount = DB::transaction(function () use ($period, $cutoffDay): ?int {
+            // Lock the period rows so repeated/concurrent Close requests stay idempotent.
+            $payrollRows = Payroll::query()
+                ->where('period_month', $period)
+                ->lockForUpdate()
+                ->get(['id_payroll', 'employee_id']);
 
-        $count =
-            Payroll::where(
-                'period_month',
-                $period
-            )
-                ->count();
+            if ($payrollRows->isEmpty()) {
+                return null;
+            }
 
-        if ($count === 0) {
+            $generated = $this->generateCutoffAutoAttendance(
+                $period,
+                $cutoffDay
+            );
 
+            Payroll::query()
+                ->where('period_month', $period)
+                ->update([
+                    'cutoff_day' => $cutoffDay,
+                    'is_locked' => true,
+                    'locked_at' => now(),
+                    'locked_by' => Auth::id(),
+                    'status' => 'Approved',
+                ]);
+
+            CompanySetting::updateOrCreate(
+                ['key' => 'attendance_cutoff_day:' . $period],
+                ['value' => $cutoffDay]
+            );
+
+            return $generated;
+        });
+
+        if ($generatedCount === null) {
             return redirect()
                 ->back()
                 ->with(
@@ -3663,47 +3799,17 @@ class PayrollController extends Controller
                 );
         }
 
-        Payroll::where(
-            'period_month',
-            $period
-        )
-            ->update([
-
-                'cutoff_day' =>
-                    $cutoffDay,
-
-                'is_locked' =>
-                    true,
-
-                'locked_at' =>
-                    now(),
-
-                'locked_by' =>
-                    Auth::id(),
-
-                'status' =>
-                    'Approved',
-            ]);
-
-        CompanySetting::updateOrCreate(
-            [
-                'key' =>
-                    'attendance_cutoff_day:' . $period,
-            ],
-            [
-                'value' =>
-                    $cutoffDay,
-            ]
-        );
+        Log::info('payroll.local.cutoff_auto_attendance.generated', [
+            'period' => $period,
+            'cutoff_day' => $cutoffDay,
+            'generated_h' => $generatedCount,
+        ]);
 
         return redirect()
             ->back()
             ->with(
                 'success',
-                "Absensi periode {$period} berhasil di-Close. "
-                . "Tanggal 01-" . ($cutoffDay - 1) . " terkunci; "
-                . "tanggal {$cutoffDay} sampai akhir bulan tetap menjadi draft; "
-                . "A/I/S/H0.5 pada rentang tersebut menjadi gantungan bulan berikutnya."
+                "Payroll periode {$period} berhasil di-Close. {$generatedCount} record H otomatis dibuat untuk hari kerja mulai tanggal {$cutoffDay} sampai akhir bulan. Record yang sudah ada tidak ditimpa; H otomatis tetap dapat dikoreksi melalui input manual atau import fingerprint setelah cut-off."
             );
     }
 

@@ -47,7 +47,7 @@ class PayrollCalendarAttendanceImport implements WithMultipleSheets, SkipsUnknow
         ];
     }
 
-    public function onUnknownSheet(string $sheetName): void
+    public function onUnknownSheet($sheetName)
     {
         // A workbook without "Detail Lengkap" may be a fingerprint workbook.
         // The controller detects this and falls back to AttendanceImport.
