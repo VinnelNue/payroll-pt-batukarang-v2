@@ -65,6 +65,11 @@ $isHeadHrd = in_array(
 $isHrd = $userRole === 'hrd';
 $isKeuangan = $userRole === 'keuangan';
 
+// Semua role yang memang dapat mengelola kontrak boleh membuka form koreksi history.
+// Penghapusan tetap lebih ketat: hanya Finance/Manager Keuangan/Super Admin atau Head HRD.
+$canEditAnyHistory = $isManagerKeuangan || $isHeadHrd || $isKeuangan || $isHrd;
+$canDeleteAnyHistory = $isManagerKeuangan || $isHeadHrd;
+
 
 /*
 |--------------------------------------------------------------------------
@@ -517,6 +522,8 @@ $terminationTypes = [
     'Pensiun'      => 'Pensiun',
     'End_Contract' => 'End Contract',
 ];
+
+$changeReasonOptions = $changeReasonOptions ?? [];
 
 $isTermination = in_array(
     $employmentType,
@@ -1189,7 +1196,7 @@ if ($endDate) {
     @if($currentHistory)
         <div class="alert alert-info mb-4">
             <i class="fas fa-info-circle me-2"></i>
-            Form ini boleh digunakan untuk melengkapi atau mengoreksi data periode aktif. Untuk perubahan resmi seperti naik/turun level, penyesuaian gaji, promosi, atau penurunan jabatan yang memiliki tanggal efektif, gunakan <strong>Tambah Contract Period / Perubahan</strong> agar nilai sebelum perubahan tetap tersimpan sebagai riwayat.
+            Form ini dapat digunakan untuk mengoreksi data Contract History yang sedang berlaku. Perubahan resmi yang harus mulai berlaku pada tanggal berbeda tetap dibuat melalui <strong>Tambah Contract Period / Perubahan</strong> agar riwayat sebelum tanggal tersebut tetap tersimpan.
         </div>
     @endif
 
@@ -2024,18 +2031,31 @@ if ($endDate) {
 
                     <div class="d-flex flex-wrap align-items-center justify-content-between gap-3">
                         <small class="text-muted me-auto">
-                            Koreksi data periode dapat disimpan di sini. Untuk perubahan level atau gaji yang berlaku mulai tanggal tertentu, gunakan <strong>Tambah Contract Period</strong>.
+                            @if($currentHistory)
+                                Simpan untuk memperbarui Contract History yang sedang berlaku. Payroll yang sudah terkunci tetap dilindungi oleh validasi server.
+                            @else
+                                Lengkapi data kontrak pertama dan tanggal mulai kerja yang sebenarnya.
+                            @endif
                         </small>
 
-                        <button
-                            type="submit"
-                            class="btn btn-primary px-4">
-
-                            <i class="fas fa-save me-1"></i>
-
-                            {{ $currentHistory ? 'Simpan Perubahan' : 'Simpan Contract Pertama' }}
-
-                        </button>
+                        @if($currentHistory)
+                            @if($canEditCurrent ?? false)
+                                <button type="submit" class="btn btn-primary px-4">
+                                    <i class="fas fa-save me-1"></i>
+                                    Simpan Perubahan Kontrak
+                                </button>
+                            @else
+                                <button type="button" class="btn btn-outline-secondary px-4" disabled>
+                                    <i class="fas fa-lock me-1"></i>
+                                    Tidak memiliki akses edit
+                                </button>
+                            @endif
+                        @else
+                            <button type="submit" class="btn btn-primary px-4">
+                                <i class="fas fa-save me-1"></i>
+                                Simpan Contract Pertama
+                            </button>
+                        @endif
 
                     </div>
 
@@ -2082,9 +2102,7 @@ if ($endDate) {
 
                 <small class="text-muted">
 
-                    Riwayat kontrak tersimpan.
-                    Contract lama otomatis menjadi HISTORY
-                    dan tidak dapat diedit.
+                    Semua periode tersimpan sebagai riwayat. Pilih <strong>Edit History</strong> untuk mengoreksi periode; perubahan pada payroll terkunci akan ditolak oleh server.
 
                 </small>
 
@@ -2165,6 +2183,7 @@ if ($endDate) {
                                 <option value="job_promotion" @selected(old('change_type') === 'job_promotion')>Promosi jabatan</option>
                                 <option value="job_demotion" @selected(old('change_type') === 'job_demotion')>Penurunan jabatan</option>
                                 <option value="position_change" @selected(old('change_type') === 'position_change')>Perubahan penempatan tanpa perubahan level/gaji</option>
+                                <option value="fingerprint_update" @selected(old('change_type') === 'fingerprint_update')>Perubahan PIN / NIK fingerprint</option>
                                 <option value="reward" @selected(old('change_type') === 'reward')>Reward / penghargaan</option>
                                 <option value="punishment" @selected(old('change_type') === 'punishment')>Punishment / sanksi</option>
                             </select>
@@ -2182,8 +2201,25 @@ if ($endDate) {
                         </div>
                     </div>
                     <div class="col-12" id="newChangeReasonField" style="display:none;">
-                        <label for="new_change_reason" class="form-label fw-semibold">Alasan Perubahan</label>
-                        <textarea name="change_reason" id="new_change_reason" class="form-control" rows="2" maxlength="1000" placeholder="Contoh: promosi level, demosi, atau penyesuaian gaji berdasarkan keputusan perusahaan">{{ old('change_reason') }}</textarea>
+                        <div class="row g-3">
+                            <div class="col-md-5">
+                                <label for="new_change_reason_option" class="form-label fw-semibold">Alasan Perubahan</label>
+                                <select name="change_reason_option" id="new_change_reason_option" class="form-select"
+                                        data-selected="{{ old('change_reason_option', '') }}">
+                                    <option value="">Pilih alasan perubahan</option>
+                                    @foreach(($changeReasonOptions[old('change_type', 'contract_renewal')] ?? []) as $reasonCode => $reasonLabel)
+                                        <option value="{{ $reasonCode }}" @selected(old('change_reason_option') === $reasonCode)>{{ $reasonLabel }}</option>
+                                    @endforeach
+                                </select>
+                                <small class="text-muted">Pilihan alasan menyesuaikan jenis perubahan.</small>
+                            </div>
+                            <div class="col-md-7" id="newChangeReasonDetailField" style="display:none;">
+                                <label for="new_change_reason_detail" class="form-label fw-semibold">Catatan / Keterangan Tambahan</label>
+                                <textarea name="change_reason_detail" id="new_change_reason_detail" class="form-control" rows="2" maxlength="850"
+                                          placeholder="Tambahkan detail keputusan, hasil evaluasi, nomor surat, atau penjelasan lainnya">{{ old('change_reason_detail', '') }}</textarea>
+                                <small class="text-muted">Opsional, kecuali jika memilih Lainnya.</small>
+                            </div>
+                        </div>
                     </div>
                 </div>
 
@@ -3026,6 +3062,7 @@ if ($endDate) {
                                         'job_promotion' => 'Promosi jabatan',
                                         'job_demotion' => 'Penurunan jabatan',
                                         'position_change' => 'Perubahan jabatan/penempatan',
+                                        'fingerprint_update' => 'Perubahan PIN / NIK fingerprint',
                                         'reward' => 'Reward / penghargaan',
                                         'punishment' => 'Punishment / sanksi',
                                     ];
@@ -3034,7 +3071,11 @@ if ($endDate) {
                                     {{ $changeLabels[$item->change_type ?? ''] ?? 'Riwayat lama' }}
                                 </small>
                                 @if($item->change_reason)
-                                    <small class="text-muted d-block">{{ $item->change_reason }}</small>
+                                    @php
+                                        $displayReason = preg_replace('/^\[reason:[a-z0-9_]+\]\s*/', '', (string) $item->change_reason);
+                                        $displayReason = preg_replace('/\r?\nCatatan:\s*/', ' — ', $displayReason);
+                                    @endphp
+                                    <small class="text-muted d-block">{{ $displayReason }}</small>
                                 @endif
 
                             </td>
@@ -3118,50 +3159,38 @@ if ($endDate) {
                             {{-- ACTION --}}
 
                             <td class="text-end">
+                                <div class="d-inline-flex flex-wrap justify-content-end gap-2">
+                                    @if($isPointerCurrent)
+                                        <span class="badge bg-primary align-self-center">Berlaku</span>
+                                    @endif
 
-                                @if($isPointerCurrent)
+                                    @if($canEditAnyHistory)
+                                        <a
+                                            href="{{ route('contracts.local.period.show', ['employee' => $employee->uuid, 'history' => $item->id_contract_history]) }}"
+                                            class="btn btn-sm btn-outline-primary">
+                                            <i class="fas fa-edit me-1"></i>Edit History
+                                        </a>
+                                    @else
+                                        <a
+                                            href="{{ route('contracts.local.period.show', ['employee' => $employee->uuid, 'history' => $item->id_contract_history]) }}"
+                                            class="btn btn-sm btn-outline-secondary">
+                                            <i class="fas fa-eye me-1"></i>Detail
+                                        </a>
+                                    @endif
 
-                                    <span class="badge bg-primary me-2">
-                                        Aktif
-                                    </span>
-
-                                    <button
-                                        type="button"
-                                        class="btn btn-sm btn-outline-primary"
-                                        onclick="window.scrollTo({top:0,behavior:'smooth'})">
-
-                                        <i class="fas fa-edit me-1"></i>
-
-                                        Buka Form Terhubung
-
-                                    </button>
-
-                                @else
-
-                                    <a
-                                        href="{{ route(
-                                            'contracts.local.period.show',
-                                            [
-                                                'employee' => $employee->uuid,
-                                                'history'  => $item->id_contract_history,
-                                            ]
-                                        ) }}"
-                                        class="btn btn-sm btn-outline-secondary">
-
-                                        <i class="fas fa-eye me-1"></i>
-
-                                        Detail
-
-                                    </a>
-
-                                    <span class="badge bg-light text-muted ms-1">
-
-                                        <i class="fas fa-lock"></i>
-
-                                    </span>
-
-                                @endif
-
+                                    @if($canDeleteAnyHistory)
+                                        <form
+                                            method="POST"
+                                            action="{{ route('contracts.local.period.destroy', ['employee' => $employee->uuid, 'history' => $item->id_contract_history]) }}"
+                                            onsubmit="return confirm('Hapus riwayat kontrak ini? Penghapusan hanya berhasil bila belum dipakai payroll maupun absensi.');">
+                                            @csrf
+                                            @method('DELETE')
+                                            <button type="submit" class="btn btn-sm btn-outline-danger" title="Hapus History">
+                                                <i class="fas fa-trash"></i>
+                                            </button>
+                                        </form>
+                                    @endif
+                                </div>
                             </td>
 
                         </tr>
@@ -3911,6 +3940,10 @@ document.addEventListener('DOMContentLoaded', function () {
     const newEndDateField = document.getElementById('newEndDateField');
     const newPeriodFormForType = document.getElementById('newPeriodForm');
     const currentContractSnapshot = document.getElementById('currentContractSnapshot');
+    const reasonOptionSelect = document.getElementById('new_change_reason_option');
+    const reasonDetailField = document.getElementById('newChangeReasonDetailField');
+    const reasonDetailInput = document.getElementById('new_change_reason_detail');
+    const reasonOptionsByType = @json($changeReasonOptions);
 
     const changeTypeHelpText = {
         initial_contract: 'Kontrak pertama. Isi status kerja dan tanggal kontrak.',
@@ -3922,9 +3955,39 @@ document.addEventListener('DOMContentLoaded', function () {
         job_promotion: 'Isi jabatan baru dan perbarui level, kategori, gaji serta tunjangan jika sesuai keputusan promosi.',
         job_demotion: 'Isi jabatan baru dan perbarui level, kategori, gaji serta tunjangan jika sesuai keputusan penurunan jabatan.',
         position_change: 'Perubahan penempatan/jabatan tanpa perubahan level, kategori, gaji, atau tunjangan.',
+        fingerprint_update: 'Ubah PIN dan/atau NIK fingerprint. Data gaji, jabatan, dan kontrak lain dipertahankan; perubahan mulai berlaku pada tanggal efektif.',
         reward: 'Reward: masukkan level dan/atau gaji yang meningkat serta alasan/keputusan. Sistem tidak menetapkan persentase otomatis.',
         punishment: 'Punishment: masukkan level dan/atau gaji yang menurun serta alasan/keputusan. Sistem tidak menetapkan potongan otomatis.',
     };
+
+    function syncReasonOptions(preserveSelection = true) {
+        if (!changeTypeSelect || !reasonOptionSelect) return;
+        const options = reasonOptionsByType[changeTypeSelect.value] || {};
+        const previous = preserveSelection
+            ? (reasonOptionSelect.value || reasonOptionSelect.dataset.selected || '')
+            : '';
+        reasonOptionSelect.innerHTML = '<option value="">Pilih alasan perubahan</option>';
+        Object.entries(options).forEach(([value, label]) => {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            reasonOptionSelect.appendChild(option);
+        });
+        reasonOptionSelect.value = Object.prototype.hasOwnProperty.call(options, previous) ? previous : '';
+        reasonOptionSelect.dataset.selected = '';
+        syncReasonDetailRequirement();
+    }
+
+    function syncReasonDetailRequirement() {
+        if (!reasonOptionSelect || !reasonDetailInput) return;
+        const hasReason = reasonOptionSelect.value !== '';
+        const selectedOther = reasonOptionSelect.value === 'other';
+        if (reasonDetailField) reasonDetailField.style.display = hasReason ? '' : 'none';
+        reasonDetailInput.required = selectedOther;
+        reasonDetailInput.placeholder = selectedOther
+            ? 'Wajib jelaskan alasan yang belum tersedia pada daftar.'
+            : 'Catatan tambahan (opsional).';
+    }
 
     function syncChangeTypeFields() {
         if (!changeTypeSelect) return;
@@ -3934,9 +3997,18 @@ document.addEventListener('DOMContentLoaded', function () {
         const isJobPromotionDemotion = ['job_promotion', 'job_demotion'].includes(type);
         const isSalaryAdjustment = type === 'salary_adjustment';
         const isPositionChange = type === 'position_change';
+        const isFingerprintUpdate = type === 'fingerprint_update';
         const isChangeOnly = !isRenewal;
 
-        if (changeReasonField) changeReasonField.style.display = isChangeOnly ? '' : 'none';
+        if (changeReasonField) changeReasonField.style.display = type === 'initial_contract' ? 'none' : '';
+        if (type === 'initial_contract' && reasonOptionSelect) {
+            reasonOptionSelect.value = '';
+            reasonOptionSelect.required = false;
+            if (reasonDetailInput) {
+                reasonDetailInput.value = '';
+                reasonDetailInput.required = false;
+            }
+        }
         if (changeTypeHelp && changeTypeHelpText[type]) changeTypeHelp.textContent = changeTypeHelpText[type];
         if (currentContractSnapshot) currentContractSnapshot.style.display = isChangeOnly ? '' : 'none';
         if (employmentStatusBlock) employmentStatusBlock.style.display = isRenewal ? '' : 'none';
@@ -3947,8 +4019,8 @@ document.addEventListener('DOMContentLoaded', function () {
         if (newJobTitleField) newJobTitleField.style.display = showPositionFields ? '' : 'none';
         if (newDepartmentField) newDepartmentField.style.display = showPositionFields ? '' : 'none';
         if (newPlacementField) newPlacementField.style.display = showPositionFields ? '' : 'none';
-        if (newFingerprintPinField) newFingerprintPinField.style.display = isRenewal ? '' : 'none';
-        if (newNikFingerprintField) newNikFingerprintField.style.display = isRenewal ? '' : 'none';
+        if (newFingerprintPinField) newFingerprintPinField.style.display = (isRenewal || isFingerprintUpdate) ? '' : 'none';
+        if (newNikFingerprintField) newNikFingerprintField.style.display = (isRenewal || isFingerprintUpdate) ? '' : 'none';
         const compensationVisible = isRenewal || isLevelChange || isSalaryAdjustment || isJobPromotionDemotion;
         if (newSalaryField) newSalaryField.style.display = compensationVisible ? '' : 'none';
         if (newAllowanceField) newAllowanceField.style.display = compensationVisible ? '' : 'none';
@@ -3956,8 +4028,8 @@ document.addEventListener('DOMContentLoaded', function () {
         if (newBpjsFields) newBpjsFields.style.display = isRenewal ? '' : 'none';
         if (newStartDateLabel) newStartDateLabel.textContent = isChangeOnly ? 'Tanggal Efektif Perubahan' : 'Tanggal Mulai Kontrak';
 
-        const reasonInput = document.getElementById('new_change_reason');
-        if (reasonInput) reasonInput.required = isChangeOnly;
+        if (reasonOptionSelect) reasonOptionSelect.required = isChangeOnly;
+        syncReasonDetailRequirement();
 
         const startInput = newPeriodFormForType?.querySelector('[name="start_date"]');
         if (startInput && isChangeOnly && startInput.dataset.userChanged !== '1') {
@@ -3973,12 +4045,17 @@ document.addEventListener('DOMContentLoaded', function () {
     effectiveDateInput?.addEventListener('change', function () {
         this.dataset.userChanged = '1';
     });
-    changeTypeSelect?.addEventListener('change', syncChangeTypeFields);
+    changeTypeSelect?.addEventListener('change', function () {
+        syncReasonOptions(false);
+        syncChangeTypeFields();
+    });
+    reasonOptionSelect?.addEventListener('change', syncReasonDetailRequirement);
     if (newPeriodFormForType) {
         const startInput = newPeriodFormForType.querySelector('[name="start_date"]');
         const defaultRenewalDate = startInput?.value || '';
         newPeriodFormForType.dataset.renewalStartDate = defaultRenewalDate;
     }
+    syncReasonOptions(true);
     syncChangeTypeFields();
 
     /*

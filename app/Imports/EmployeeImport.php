@@ -220,7 +220,7 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
 
 
 
-    private function parseDate(mixed $value, bool $required = false): ?string
+    private function parseDate(mixed $value): ?string
 
     {
 
@@ -242,7 +242,7 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
 
         if ($value === null || trim((string) $value) === '') {
 
-            return $required ? now()->format('Y-m-d') : null;
+            return null;
 
         }
 
@@ -427,7 +427,7 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
 
         } catch (\Throwable) {
 
-            return $required ? now()->format('Y-m-d') : null;
+            return null;
 
         }
 
@@ -452,25 +452,27 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
         $startText = null;
         $endText = null;
 
-        if (preg_match('/^(.+?)\s+-\s+(.+)$/u', $text, $m)) {
+        if (preg_match('/^(.+?)\s+-\s*(.*)$/u', $text, $m)) {
             $startText = trim($m[1]);
-            $endText = trim($m[2]);
-        } elseif (preg_match('/^(.+?)\s+s\s*\/\s*d\s+(.+)$/iu', $text, $m)) {
+            $endText = trim($m[2]) !== '' ? trim($m[2]) : null;
+        } elseif (preg_match('/^(.+?)\s+s\s*\/\s*d(?:\s+(.*))?$/iu', $text, $m)) {
             $startText = trim($m[1]);
-            $endText = trim($m[2]);
-        } elseif (preg_match('/^(.+?)\s+sd\s+(.+)$/iu', $text, $m)) {
+            $endText = isset($m[2]) && trim($m[2]) !== '' ? trim($m[2]) : null;
+        } elseif (preg_match('/^(.+?)\s+sd(?:\s+(.*))?$/iu', $text, $m)) {
             $startText = trim($m[1]);
-            $endText = trim($m[2]);
+            $endText = isset($m[2]) && trim($m[2]) !== '' ? trim($m[2]) : null;
+        } else {
+            // A single valid date means an open-ended/current contract.
+            $startText = $text;
+            $endText = null;
         }
 
-        if ($startText === null) {
-            return null;
-        }
+        $start = $this->parseDate($startText);
+        $end = $endText !== null ? $this->parseDate($endText) : null;
 
-        $start = $this->parseDate($startText, false);
-        $end = $this->parseDate($endText, false);
-
-        if (!$start) {
+        // An explicitly supplied but malformed end date must never be silently
+        // converted to NULL (an open-ended contract).
+        if (!$start || ($endText !== null && $end === null) || ($end !== null && $end < $start)) {
             return null;
         }
 
@@ -855,6 +857,15 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
 
      */
 
+    private function isTerminationEmploymentType(string $employmentType): bool
+    {
+        return in_array(
+            strtoupper(str_replace([' ', '-'], '_', trim($employmentType))),
+            ['PHK', 'RESIGN', 'PENSIUN', 'END_CONTRACT'],
+            true
+        );
+    }
+
     private function parseExcelEmploymentStatus(mixed $value): array
 
     {
@@ -1096,35 +1107,20 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
         if ($contracts === []) {
 
             $startDate = $this->parseDate(
-
                 $this->value($row, ['start_date', 'tanggal_mulai']),
-
-                false
-
             );
+            $rawEndDate = $this->value($row, ['end_date', 'tanggal_berakhir']);
+            $endDate = $rawEndDate !== null ? $this->parseDate($rawEndDate) : null;
 
-
-
-            if ($startDate) {
-
+            if ($startDate
+                && ($rawEndDate === null || $endDate !== null)
+                && ($endDate === null || $endDate >= $startDate)) {
                 $contracts[] = [
-
                     'sequence' => 1,
-
                     'raw' => null,
-
                     'start_date' => $startDate,
-
-                    'end_date' => $this->parseDate(
-
-                        $this->value($row, ['end_date', 'tanggal_berakhir']),
-
-                        false
-
-                    ),
-
+                    'end_date' => $endDate,
                 ];
-
             }
 
         }
@@ -1182,22 +1178,22 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
     private function hasLockedPayrollForHistory(ContractHistoryLocal $history, int $employeeId): bool
     {
         $start = Carbon::parse($history->start_date)->startOfMonth();
-        $end = $history->end_date
-            ? Carbon::parse($history->end_date)->endOfMonth()
-            : Carbon::today()->endOfMonth();
+        $endCandidates = array_values(array_filter([
+            $history->end_date ? Carbon::parse($history->end_date)->toDateString() : null,
+            $history->exit_date ? Carbon::parse($history->exit_date)->toDateString() : null,
+        ]));
+        $effectiveEnd = $endCandidates === [] ? null : min($endCandidates);
 
-        if ($history->exit_date) {
-            $exitEnd = Carbon::parse($history->exit_date)->endOfMonth();
-            if ($exitEnd->lt($end)) {
-                $end = $exitEnd;
-            }
-        }
-
-        return Payroll::query()
+        $query = Payroll::query()
             ->where('employee_id', $employeeId)
             ->where('is_locked', true)
-            ->whereBetween('period_month', [$start->format('Y-m'), $end->format('Y-m')])
-            ->exists();
+            ->where('period_month', '>=', $start->format('Y-m'));
+
+        if ($effectiveEnd !== null) {
+            $query->where('period_month', '<=', Carbon::parse($effectiveEnd)->format('Y-m'));
+        }
+
+        return $query->exists();
     }
 
     private function selectCurrentHistory(iterable $histories): ?ContractHistoryLocal
@@ -1219,6 +1215,7 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
         $histories = $contract->histories()
             ->orderBy('start_date')
             ->orderBy('id_contract_history')
+            ->lockForUpdate()
             ->get()
             ->values();
 
@@ -1229,7 +1226,9 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
             $nextStart = Carbon::parse($next->start_date)->startOfDay();
 
             if ($currentStart->gte($nextStart)) {
-                continue; // preserve the rows; overlap is handled as a data error below
+                throw new \RuntimeException(
+                    'Import dibatalkan: ditemukan dua Contract History dengan tanggal mulai yang sama atau urutan yang tidak valid.'
+                );
             }
 
             $currentEnd = $current->end_date
@@ -1257,8 +1256,14 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
                     ->exists();
 
                 if ($hasLockedPayroll) {
-                    // Do not rewrite a locked payroll's historical contract basis.
-                    continue;
+                    // Never leave an overlap behind when a locked payroll blocks
+                    // timeline normalization. The enclosing employee transaction
+                    // will roll back this row rather than saving ambiguous history.
+                    throw new \RuntimeException(
+                        'Import dibatalkan: Contract History lama perlu ditutup pada bulan '
+                        . $boundaryMonth
+                        . ', tetapi payroll bulan tersebut sudah terkunci. Buka kunci melalui prosedur resmi atau koreksi tanggal terlebih dahulu.'
+                    );
                 }
 
                 $current->update([
@@ -1297,7 +1302,8 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
 
 
 
-            DB::transaction(function () use ($row, $nikKtp): void {
+            try {
+                $wasCreated = DB::transaction(function () use ($row, $nikKtp): bool {
                 // PTKP hanya dibaca dari kolom Excel Status_Pernikahan.
                 // Nilainya hanya disimpan ke contract history sebagai ptkp_status.
                 // employees.marital_status TIDAK disentuh oleh importer ini.
@@ -1339,8 +1345,6 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
                     'birth_date' => $this->parseDate(
 
                         $this->value($row, ['birth_date', 'tanggal_lahir']),
-
-                        true
 
                     ),
 
@@ -1507,6 +1511,14 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
 
                 );
 
+                // Serialize import writes with ContractLocalController so two
+                // processes cannot append/normalize the same employee timeline
+                // concurrently.
+                $contract = ContractLocal::query()
+                    ->whereKey($contract->id_contract)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
 
 
                 $statusKaryawanValue = $this->value(
@@ -1561,8 +1573,6 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
 
                         ]),
 
-                        false
-
                     );
 
 
@@ -1587,42 +1597,72 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
 
 
 
-                /*
-                 * Jika kolom Kontrak I-VII kosong/tidak terbaca, jangan membatalkan
-                 * pembuatan data karyawan. Tetap buat 1 history dasar menggunakan
-                 * tanggal U (Masa Kerja dihitung mulai). Ini memastikan employee
-                 * tetap memiliki contract/history dan dapat tampil di index.
-                 */
-                if ($contractRows === []) {
-                    $fallbackStartDate = $this->parseDate(
-                        $this->value($row, [
-                            'masa_kerja_dihitung_mulai',
-                            'masa_kerja',
-                            'tanggal_mulai_kerja',
-                            'start_date',
-                        ]),
-                        false
-                    );
+                // A terminal/non-active status must be represented in the final
+                // Contract History with an explicit effective exit date. Merely
+                // setting employees.is_active=false is not sufficient: historical
+                // payroll eligibility intentionally includes inactive employees
+                // when a contract period still covers the selected month.
+                $statusLabel = trim((string) $statusKaryawanValue);
+                $normalizedStatus = strtoupper(str_replace([' ', '-'], '_', $statusLabel));
+                $normalizedStatusCompact = str_replace('_', '', $normalizedStatus);
+                $terminationType = in_array($excelEmployment['employment_type'] ?? null, [
+                    'PHK', 'Resign', 'Pensiun', 'End_Contract',
+                ], true) ? $excelEmployment['employment_type'] : null;
 
-                    if (!$fallbackStartDate) {
-                        $fallbackStartDate = now()->format('Y-m-d');
-                    }
-
-                    $fallbackSequence = null;
-
-                    if ($excelEmployment['employment_type'] === 'PKWT') {
-                        $fallbackSequence = $excelEmployment['pkwt_sequence'] ?? 1;
-                    }
-
-                    $contractRows = [[
-                        'sequence' => $fallbackSequence ?? 0,
-                        'raw' => null,
-                        'start_date' => $fallbackStartDate,
-                        'end_date' => null,
-                    ]];
+                $explicitInactiveStatus = str_contains($normalizedStatusCompact, 'NONAKTIF')
+                    || str_contains($normalizedStatusCompact, 'TIDAKAKTIF')
+                    || str_contains($normalizedStatusCompact, 'INACTIVE')
+                    || str_contains($normalizedStatusCompact, 'DISABLED');
+                if ($terminationType === null && $explicitInactiveStatus) {
+                    $terminationType = 'End_Contract';
                 }
 
+                $terminationDate = $this->parseDate($this->value($row, [
+                    'exit_date', 'tanggal_keluar', 'tanggal_berhenti',
+                    'tanggal_resign', 'tanggal_phk', 'tanggal_pensiun',
+                    'tanggal_end_contract', 'tanggal_akhir_kerja',
+                ]));
 
+                // For End_Contract, the final Contract I-VII range itself may
+                // contain the official inclusive final date.
+                if ($terminationDate === null && $terminationType === 'End_Contract' && $contractRows !== []) {
+                    $lastContractRow = $contractRows[array_key_last($contractRows)];
+                    $terminationDate = $lastContractRow['end_date'] ?? null;
+                } elseif ($terminationDate === null && $terminationType === 'End_Contract') {
+                    $existingLastHistory = $contract->histories()
+                        ->orderByDesc('start_date')
+                        ->orderByDesc('id_contract_history')
+                        ->first();
+                    $terminationDate = $existingLastHistory?->end_date
+                        ? Carbon::parse($existingLastHistory->end_date)->toDateString()
+                        : null;
+                }
+
+                if ($terminationType !== null && $terminationDate === null) {
+                    throw new \RuntimeException(
+                        'Status karyawan menunjukkan hubungan kerja berakhir, tetapi tanggal efektif keluar tidak tersedia. Isi tanggal keluar/resign/PHK atau koreksi melalui Contract Period.'
+                    );
+                }
+
+                $terminationReason = $terminationType !== null
+                    ? $this->cleanText(
+                        $this->value($row, ['exit_reason', 'alasan_keluar', 'alasan_resign', 'keterangan_keluar']),
+                        $statusLabel !== '' ? $statusLabel : $terminationType
+                    )
+                    : null;
+                $lastContractRowStartDate = $contractRows !== []
+                    ? ($contractRows[array_key_last($contractRows)]['start_date'] ?? null)
+                    : null;
+
+                if ($terminationType !== null && $lastContractRowStartDate !== null
+                    && $terminationDate < $lastContractRowStartDate) {
+                    throw new \RuntimeException(
+                        'Tanggal keluar tidak boleh lebih awal daripada start_date Contract History terakhir pada file import.'
+                    );
+                }
+
+                // No valid contract date means employee master data may be imported,
+                // but no Contract History is fabricated. start_date is mandatory.
 
                 $historyModels = [];
 
@@ -1802,7 +1842,15 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
 
                     }
 
-
+                    // When the workbook includes contract rows, store the
+                    // termination on the final effective row itself. This keeps
+                    // re-import idempotent and preserves its original PKWT number.
+                    $isTerminationHistoryRow = $terminationType !== null
+                        && $lastContractRowStartDate !== null
+                        && $contractRow['start_date'] === $lastContractRowStartDate;
+                    if ($isTerminationHistoryRow) {
+                        $employmentType = $terminationType;
+                    }
 
                     $historyData = [
 
@@ -1893,15 +1941,17 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
 
                         'employment_type' => $employmentType,
 
-                        'pkwt_sequence' => $employmentType === 'PKWT' ? $historySequence : null,
+                        'pkwt_sequence' => $isTerminationHistoryRow && $sequence > 0
+                            ? $sequence
+                            : ($employmentType === 'PKWT' ? $historySequence : null),
 
                         'start_date' => $contractRow['start_date'],
 
                         'end_date' => $contractRow['end_date'],
 
-                        'exit_date' => null,
+                        'exit_date' => $isTerminationHistoryRow ? $terminationDate : null,
 
-                        'exit_reason' => null,
+                        'exit_reason' => $isTerminationHistoryRow ? $terminationReason : null,
 
                     ];
 
@@ -1985,6 +2035,61 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
 
 
 
+                if ($terminationType !== null && $contractRows === []) {
+                    // Existing employee may be imported with only a terminal
+                    // status/date and no new Contract I-VII cell. Apply it to the
+                    // latest saved history, but only if the effective data changes.
+                    $terminationHistory = $contract->histories()
+                        ->orderByDesc('start_date')
+                        ->orderByDesc('id_contract_history')
+                        ->lockForUpdate()
+                        ->first();
+
+                    if (!$terminationHistory) {
+                        throw new \RuntimeException(
+                            'Status terminasi tidak dapat diimpor karena karyawan belum memiliki Contract History dengan start_date yang valid.'
+                        );
+                    }
+
+                    $historyStart = Carbon::parse($terminationHistory->start_date)->toDateString();
+                    if ($terminationDate < $historyStart) {
+                        throw new \RuntimeException(
+                            'Tanggal keluar tidak boleh lebih awal daripada start_date Contract History terakhir.'
+                        );
+                    }
+
+                    $terminalChanges = [];
+                    if ((string) $terminationHistory->employment_type !== (string) $terminationType) {
+                        $terminalChanges['employment_type'] = $terminationType;
+                    }
+                    if (!$terminationHistory->exit_date
+                        || Carbon::parse($terminationHistory->exit_date)->toDateString() !== $terminationDate) {
+                        $terminalChanges['exit_date'] = $terminationDate;
+                    }
+                    if ((string) ($terminationHistory->exit_reason ?? '') !== (string) ($terminationReason ?? '')) {
+                        $terminalChanges['exit_reason'] = $terminationReason;
+                    }
+                    if ($terminalChanges !== []) {
+                        $terminationMonth = Carbon::parse($terminationDate)->format('Y-m');
+                        $hasLockedTerminationPayroll = Payroll::query()
+                            ->where('employee_id', $employee->id_employee)
+                            ->where('is_locked', true)
+                            ->where('period_month', '>=', $terminationMonth)
+                            ->exists();
+
+                        if ($hasLockedTerminationPayroll) {
+                            throw new \RuntimeException(
+                                'Tanggal terminasi tidak dapat diimpor karena terdapat payroll terkunci pada bulan efektif keluar atau sesudahnya.'
+                            );
+                        }
+
+                        $terminationHistory->update([
+                            ...$terminalChanges,
+                            'is_active' => false,
+                        ]);
+                    }
+                }
+
                 // Re-read the complete history set, not only rows present in this
                 // Excel import, and normalize open periods against a later history.
                 $this->normalizeHistoryTimeline($contract);
@@ -1998,17 +2103,35 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
                     $currentHistory->update(['is_active' => true]);
                 }
 
-                $statusKaryawan = strtoupper(trim((string) $this->value(
-                    $row,
-                    ['status_karyawan', 'status_hubungan_kerja']
-                )));
+                $normalizedEmploymentStatus = $normalizedStatus;
+                $terminationHistory = $terminationType !== null
+                    ? $contract->histories()
+                        ->orderByDesc('start_date')
+                        ->orderByDesc('id_contract_history')
+                        ->first()
+                    : null;
+                $terminationIsEffective = $terminationHistory
+                    && $this->isTerminationEmploymentType((string) $terminationHistory->employment_type)
+                    && ContractHistoryResolver::effectiveEnd($terminationHistory)?->lt(Carbon::today());
 
-                $normalizedEmploymentStatus = strtoupper(str_replace([' ', '-'], '_', $statusKaryawan));
-                $isFormalTermination = str_contains($normalizedEmploymentStatus, 'PHK')
-                    || str_contains($normalizedEmploymentStatus, 'RESIGN')
-                    || str_contains($normalizedEmploymentStatus, 'PENSIUN')
-                    || str_contains($normalizedEmploymentStatus, 'END_CONTRACT');
-                $employeeActive = !$isFormalTermination;
+                $isExplicitActive = str_contains($normalizedEmploymentStatus, 'AKTIF')
+                    || str_contains($normalizedEmploymentStatus, 'ACTIVE')
+                    || str_contains($normalizedEmploymentStatus, 'TETAP')
+                    || str_contains($normalizedEmploymentStatus, 'PKWTT')
+                    || str_contains($normalizedEmploymentStatus, 'KONTRAK')
+                    || str_contains($normalizedEmploymentStatus, 'PKWT')
+                    || str_contains($normalizedEmploymentStatus, 'PROBATION')
+                    || str_contains($normalizedEmploymentStatus, 'INTERNSHIP')
+                    || str_contains($normalizedEmploymentStatus, 'MAGANG');
+
+                // A termination only deactivates the master after its inclusive
+                // final work date has passed. Blank/unknown statuses preserve the
+                // existing active flag instead of silently reactivating it.
+                $employeeActive = $terminationType !== null
+                    ? ($terminationIsEffective ? false : (bool) $employee->is_active)
+                    : ($explicitInactiveStatus
+                        ? false
+                        : ($isExplicitActive ? true : (bool) $employee->is_active));
 
                 $contract->update([
                     'current_contract_history_id' => $currentHistory?->id_contract_history,
@@ -2021,13 +2144,24 @@ class EmployeeImport implements ToCollection, WithHeadingRow, SkipsEmptyRows
                     'is_active' => $employeeActive,
                 ]);
 
-                if ($employee->wasRecentlyCreated) {
+                return (bool) $employee->wasRecentlyCreated;
+                });
+
+                if ($wasCreated) {
                     $this->importedCount++;
                 } else {
                     $this->updatedCount++;
                 }
-
-            });
+            } catch (\Throwable $exception) {
+                // Isolate each employee row: one invalid date or a locked payroll
+                // must roll back only that employee, not abort the whole workbook.
+                Log::warning('EmployeeImport row rejected.', [
+                    'row_index' => $rowIndex,
+                    'nik_ktp' => $nikKtp,
+                    'reason' => $exception->getMessage(),
+                ]);
+                continue;
+            }
 
         }
 

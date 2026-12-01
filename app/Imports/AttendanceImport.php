@@ -6,6 +6,7 @@ use App\Models\AttendanceRecord;
 use App\Models\ContractHistoryLocal;
 use App\Models\Employee;
 use App\Models\FingerprintLog;
+use App\Models\FingerprintNameMapping;
 use App\Models\Holiday;
 use App\Models\Payroll;
 use App\Support\ContractHistoryResolver;
@@ -116,7 +117,7 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                 $rawTime = $cleanRow['jam'] ?? $cleanRow['time'] ?? $cleanRow['waktu'] ?? null;
 
-                if ((($nik === '') && ($pin === '')) || $rawDate === null || $rawDate === '') {
+                if ((($nik === '') && ($pin === '') && ($name === '')) || $rawDate === null || $rawDate === '') {
 
                     continue;
 
@@ -134,9 +135,16 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                 $dateString = $date->format('Y-m-d');
 
-                $identity = $nik !== '' ? $nik : $pin;
+                $normalizedName = self::normalizeFingerprintName($name);
 
-                $mapKey = $targetPeriod . '|' . $identity . '|' . mb_strtolower($name);
+                // Nama menjadi bagian identitas grup ketika PIN/NIK kosong.
+                // Ini mencegah semua baris tanpa ID bergabung ke satu grup kosong.
+                $mapKey = implode('|', [
+                    $targetPeriod,
+                    $nik,
+                    $pin,
+                    $normalizedName,
+                ]);
 
                 self::$globalAttendanceBuffer[$targetPeriod] ??= [];
 
@@ -167,6 +175,7 @@ class AttendanceImport implements ToCollection, WithHeadingRow
                         'attendance_date' => $dateString,
                         'pin_mesin' => $pin,
                         'nik_mesin' => $nik,
+                        'fingerprint_name' => $name,
                         'scan_at' => $scanAt->format('Y-m-d H:i:s'),
                         'device_sn' => $this->nullableString($cleanRow['sn_mesin'] ?? $cleanRow['snmesin'] ?? null, 100),
                         'device_name' => $this->nullableString($cleanRow['nama_mesin'] ?? $cleanRow['namamesin'] ?? null, 150),
@@ -366,7 +375,14 @@ class AttendanceImport implements ToCollection, WithHeadingRow
             'raw_logs_processed' => 0,
 
             'raw_logs_unmatched' => 0,
+            'raw_logs_matched_by_name' => 0,
+            'raw_logs_name_ambiguous' => 0,
+            'raw_logs_name_not_found' => 0,
+            'raw_logs_name_no_valid_contract' => 0,
             'auto_alpha' => 0,
+            'replaced_cutoff_auto' => 0,
+            'resolved_employee_ids_by_period' => [],
+            'skipped_next_period_locked' => 0,
 
         ];
 
@@ -486,45 +502,32 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                 }
 
-                // Fallback exact-name candidates dimuat sekaligus, bukan per karyawan.
+                // Nama sumber dapat dipetakan ke karyawan melalui alias yang dikonfirmasi.
+                // Jika belum ada alias, nama master karyawan hanya dicocokkan secara exact
+                // setelah normalisasi ringan (huruf besar/kecil, tanda baca, spasi).
+                $normalizedNames = array_values(array_unique(array_filter(array_map(
+                    static fn (string $name): string => self::normalizeFingerprintName($name),
+                    array_values($names)
+                ))));
 
-                $fallbackEmployees = collect();
+                $nameMappingsByName = $normalizedNames === []
+                    ? collect()
+                    : FingerprintNameMapping::query()
+                        ->with('employee.contract.histories')
+                        ->whereIn('normalized_name', $normalizedNames)
+                        ->get()
+                        ->groupBy('normalized_name');
 
-                foreach (array_chunk(array_values($names), 50) as $nameChunk) {
-
-                    $chunkNames = array_map(
-
-                        static fn (string $name): string => mb_strtolower(trim($name)),
-
-                        $nameChunk
-
-                    );
-
-                    $found = Employee::query()
-
+                // Master employee biasanya jauh lebih kecil daripada log fingerprint.
+                // Load sekali agar normalisasi nama dilakukan konsisten di PHP.
+                $employeesByNormalizedName = $normalizedNames === []
+                    ? collect()
+                    : Employee::query()
                         ->with('contract.histories')
-
-                        ->where(function ($query) use ($chunkNames): void {
-
-                            foreach ($chunkNames as $name) {
-
-                                $query->orWhereRaw('LOWER(TRIM(full_name)) = ?', [$name]);
-
-                            }
-
-                        })
-
-                        ->get();
-
-                    $fallbackEmployees = $fallbackEmployees->concat($found);
-
-                }
-
-                $fallbackEmployeesByName = $fallbackEmployees->keyBy(
-
-                    static fn (Employee $employee): string => mb_strtolower(trim((string) $employee->full_name))
-
-                );
+                        ->get()
+                        ->groupBy(static fn (Employee $employee): string => self::normalizeFingerprintName(
+                            (string) $employee->full_name
+                        ));
 
                 $resolvedRows = [];
 
@@ -538,7 +541,6 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                 $historyUpdates = [];
 
-                $fallbackCache = [];
 
                 foreach ($employeesData as $data) {
 
@@ -548,66 +550,16 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                     $name = trim((string) ($data['nama_karyawan'] ?? ''));
 
-                    $normalizedName = mb_strtolower($name);
+                    $normalizedName = self::normalizeFingerprintName($name);
 
                     $candidateHistories = [];
 
                     if ($nik !== '' && !empty($historiesByNik[$nik])) {
-
                         $candidateHistories += $historiesByNik[$nik];
-
                     }
 
                     if ($pin !== '' && !empty($historiesByPin[$pin])) {
-
                         $candidateHistories += $historiesByPin[$pin];
-
-                    }
-
-                    $employeeFallback = null;
-
-                    if ($candidateHistories === [] && $normalizedName !== '') {
-
-                        $employeeFallback = $fallbackEmployeesByName->get($normalizedName);
-
-                        // Pertahankan fallback substring lama hanya untuk nama yang tidak exact-match.
-
-                        if (!$employeeFallback && !array_key_exists($normalizedName, $fallbackCache)) {
-
-                            $employeeFallback = Employee::query()
-
-                                ->with('contract.histories')
-
-                                ->whereRaw('LOWER(TRIM(full_name)) LIKE ?', ['%' . $normalizedName . '%'])
-
-                                ->orderByRaw('CHAR_LENGTH(full_name) ASC')
-
-                                ->first();
-
-                            $fallbackCache[$normalizedName] = $employeeFallback;
-
-                        } elseif (!$employeeFallback) {
-
-                            $employeeFallback = $fallbackCache[$normalizedName];
-
-                        }
-
-                    }
-
-                    if ($candidateHistories !== []) {
-
-                        uasort($candidateHistories, static function ($left, $right): int {
-
-                            return strcmp(
-
-                                (string) ($right->start_date?->format('Y-m-d') ?? ''),
-
-                                (string) ($left->start_date?->format('Y-m-d') ?? '')
-
-                            );
-
-                        });
-
                     }
 
                     $groupMatched = false;
@@ -628,20 +580,35 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                         $importedDateSet[$dateString] = true;
 
-                        $history = self::findHistoryForDate($candidateHistories, $dateString);
+                        // Prioritas pertama: PIN/NIK hanya sah jika tepat satu history
+                        // mencakup tanggal scan. End date bersifat inclusive melalui resolver.
+                        $identityMatches = ContractHistoryResolver::matchingDate(
+                            array_values($candidateHistories),
+                            $dateString
+                        );
 
+                        $history = $identityMatches->count() === 1
+                            ? $identityMatches->first()
+                            : null;
                         $employee = $history?->contract?->employee;
+                        $resolutionMethod = $employee ? 'identity' : null;
+                        $nameResolutionStatus = null;
 
-                        // Bila NIK/PIN belum terikat pada history periode tersebut, gunakan fallback nama.
+                        // Jika identitas tidak tersedia, tidak dikenal, atau tidak berlaku
+                        // pada tanggal scan, coba alias nama / nama master yang exact.
+                        if (!$history || !$employee) {
+                            [$nameEmployee, $nameHistory, $nameResolutionStatus] = self::resolveByFingerprintName(
+                                $name,
+                                $dateString,
+                                $nameMappingsByName,
+                                $employeesByNormalizedName
+                            );
 
-                        if ((!$history || !$employee) && $employeeFallback) {
-
-                            $fallbackHistories = $employeeFallback->contract?->histories ?? collect();
-
-                            $history = self::findHistoryForDate($fallbackHistories, $dateString);
-
-                            $employee = $history ? $employeeFallback : null;
-
+                            if ($nameEmployee && $nameHistory) {
+                                $employee = $nameEmployee;
+                                $history = $nameHistory;
+                                $resolutionMethod = 'name';
+                            }
                         }
 
                         $employeeIdForLog = $employee ? (int) $employee->id_employee : null;
@@ -669,9 +636,17 @@ class AttendanceImport implements ToCollection, WithHeadingRow
                             $summary['raw_logs_processed']++;
 
                             if (!$employeeIdForLog) {
-
                                 $summary['raw_logs_unmatched']++;
 
+                                if ($nameResolutionStatus === 'ambiguous') {
+                                    $summary['raw_logs_name_ambiguous']++;
+                                } elseif ($nameResolutionStatus === 'no_valid_contract') {
+                                    $summary['raw_logs_name_no_valid_contract']++;
+                                } elseif ($nameResolutionStatus === 'not_found') {
+                                    $summary['raw_logs_name_not_found']++;
+                                }
+                            } elseif ($resolutionMethod === 'name') {
+                                $summary['raw_logs_matched_by_name']++;
                             }
 
                         }
@@ -700,20 +675,17 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                         ];
 
-                        if ($nik !== '' && empty($history->nik_fingerprint)) {
+                        $identityCanBeBound = $resolutionMethod === 'identity'
+                            || ($candidateHistories === [] && $resolutionMethod === 'name');
 
+                        if ($identityCanBeBound && $nik !== '' && empty($history->nik_fingerprint)) {
                             $historyUpdates[$historyId]['changes']['nik_fingerprint'] = $nik;
-
                             $history->nik_fingerprint = $nik;
-
                         }
 
-                        if ($pin !== '' && empty($history->fingerprint_pin)) {
-
+                        if ($identityCanBeBound && $pin !== '' && empty($history->fingerprint_pin)) {
                             $historyUpdates[$historyId]['changes']['fingerprint_pin'] = $pin;
-
                             $history->fingerprint_pin = $pin;
-
                         }
 
                         $resolvedRows[] = [
@@ -758,7 +730,11 @@ class AttendanceImport implements ToCollection, WithHeadingRow
                     ->where('start_date', '<=', $periodEndString)
                     ->where(function ($query) use ($periodStartString): void {
                         $query->whereNull('end_date')
-                            ->orWhere('end_date', '>', $periodStartString);
+                            ->orWhere('end_date', '>=', $periodStartString);
+                    })
+                    ->where(function ($query) use ($periodStartString): void {
+                        $query->whereNull('exit_date')
+                            ->orWhere('exit_date', '>=', $periodStartString);
                     })
                     ->where(function ($query): void {
                         $query->where(function ($identityQuery): void {
@@ -881,14 +857,33 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                 if ($resolvedRows === [] && $resolvedRawLogs === []) {
 
-                    foreach ($historyUpdates as $update) {
-
-                        if ($update['changes'] !== []) {
-
-                            $update['model']->update($update['changes']);
-
+                    foreach ($historyUpdates as $historyId => $update) {
+                        if ($update['changes'] === []) {
+                            continue;
                         }
 
+                        // Re-check under a row lock so parallel fingerprint imports
+                        // cannot overwrite an identifier filled by another process.
+                        $lockedHistory = ContractHistoryLocal::query()
+                            ->whereKey($historyId)
+                            ->lockForUpdate()
+                            ->first();
+
+                        if (!$lockedHistory) {
+                            continue;
+                        }
+
+                        $safeChanges = [];
+                        foreach ($update['changes'] as $field => $value) {
+                            if (in_array($field, ['nik_fingerprint', 'fingerprint_pin'], true)
+                                && trim((string) ($lockedHistory->{$field} ?? '')) === '') {
+                                $safeChanges[$field] = $value;
+                            }
+                        }
+
+                        if ($safeChanges !== []) {
+                            $lockedHistory->update($safeChanges);
+                        }
                     }
 
                     continue;
@@ -920,6 +915,26 @@ class AttendanceImport implements ToCollection, WithHeadingRow
                     $payrollByEmployee[$employeeId] ??= $payroll;
 
                 }
+
+                // Cut Off mengunci seluruh periode, termasuk karyawan eligible yang belum
+                // memiliki row payroll tetapi memiliki dummy attendance cutoff_auto.
+                $periodLockRow = Payroll::query()
+                    ->where('period_month', $targetPeriod)
+                    ->where('is_locked', true)
+                    ->orderByDesc('id_payroll')
+                    ->first(['cutoff_day']);
+
+                $periodIsLocked = $periodLockRow !== null;
+                $periodCutoffDay = max(
+                    1,
+                    min(31, (int) ($periodLockRow?->cutoff_day ?? 26))
+                );
+
+                $nextPeriod = $periodStart->copy()->addMonth()->format('Y-m');
+                $nextPeriodIsLocked = Payroll::query()
+                    ->where('period_month', $nextPeriod)
+                    ->where('is_locked', true)
+                    ->exists();
 
                 // Attendance existing diambil sekali per periode, bukan per hari.
 
@@ -957,65 +972,63 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                     $payroll = $payrollByEmployee[$employeeId] ?? null;
 
-                    $isLocked = (bool) ($payroll?->is_locked ?? false);
-
-                    $cutoffDay = max(1, min(31, (int) ($payroll?->cutoff_day ?? 26)));
+                    // Jika employee tidak memiliki row payroll, gunakan lock dan cutoff
+                    // periode yang sama dengan payroll yang sudah di-Close.
+                    $isLocked = (bool) ($payroll?->is_locked ?? $periodIsLocked);
+                    $cutoffDay = max(
+                        1,
+                        min(31, (int) ($payroll?->cutoff_day ?? $periodCutoffDay))
+                    );
 
                     if ($isLocked && $row['day'] < $cutoffDay) {
-
                         $summary['skipped_locked']++;
-
                         continue;
+                    }
 
+                    // Mengikuti aturan halaman payroll: setelah periode berikutnya di-lock,
+                    // attendance gantungan periode ini tidak boleh diubah lagi.
+                    if ($isLocked && $nextPeriodIsLocked && $row['day'] >= $cutoffDay) {
+                        $summary['skipped_next_period_locked']++;
+                        continue;
                     }
 
                     $key = $employeeId . '|' . $row['attendance_date'];
-
                     $existing = $existingRecords->get($key);
-
                     $existingSource = strtolower(trim((string) ($existing?->source ?? '')));
 
-                    // Catatan manual dari UI / Excel selalu menang terhadap fingerprint.
-
+                    // Manual dan maternity tetap mempunyai prioritas atas fingerprint.
                     if ($existing && in_array($existingSource, self::MANUAL_SOURCES, true)) {
-
                         $summary['skipped_manual']++;
-
                         continue;
-
                     }
 
                     $status = strtoupper(trim((string) $row['status']));
                     $currentStatus = strtoupper(trim((string) ($existing?->status ?? '')));
 
-                    // resolvedRows sekarang hanya berisi tanggal yang benar-benar
-                    // tercantum pada file import. Karena itu A pada tanggal tersebut
-                    // adalah hasil final hari itu dan boleh mengganti H cutoff_auto.
-                    // Tanggal lain di luar file tidak disentuh.
                     if ($status === 'A') {
                         $summary['auto_alpha']++;
                     }
 
-                    $replacesCutoffAutoWithPunch =
-                        $existing
-                        && $existingSource === 'cutoff_auto'
-                        && $status === 'H';
+                    // Dummy Cut Off dibuat selalu dengan status H.
+                    // Scan aktual H harus tetap mengubah source menjadi fingerprint walau
+                    // teks statusnya sama. Status A otomatis berbeda dari dummy H dan juga
+                    // masuk ke proses update.
+                    $replacesCutoffAuto = $existing && $existingSource === 'cutoff_auto';
+                    $replacesCutoffAutoWithPunch = $replacesCutoffAuto && $status === 'H';
 
-                    // Walau status H sama, punch fingerprint nyata tetap menandai
-                    // record sebagai sumber fingerprint, bukan placeholder cutoff.
                     if ($existing && $currentStatus === $status && !$replacesCutoffAutoWithPunch) {
                         $summary['unchanged']++;
                         continue;
                     }
 
                     if ($existing) {
-
                         $summary['updated']++;
 
+                        if ($replacesCutoffAuto) {
+                            $summary['replaced_cutoff_auto']++;
+                        }
                     } else {
-
                         $summary['inserted']++;
-
                     }
 
                     $upserts[] = [
@@ -1082,6 +1095,8 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                                 'contract_history_id',
 
+                                'fingerprint_name',
+
                                 'updated_at',
 
                             ]
@@ -1092,6 +1107,16 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
                 });
 
+                // Employee yang berhasil dipetakan ke fingerprint/Contract History
+                // untuk periode ini dipakai untuk menyegarkan snapshot gantungan.
+                // Ini juga memperbaiki snapshot lama ketika file di-import ulang
+                // tetapi status attendance sudah lebih dulu menjadi fingerprint.
+                foreach ($resolvedEmployeeIds as $resolvedEmployeeId) {
+                    $summary['resolved_employee_ids_by_period'][$targetPeriod][
+                        (int) $resolvedEmployeeId
+                    ] = true;
+                }
+
             }
 
         } finally {
@@ -1100,6 +1125,12 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
             self::$globalAttendanceBuffer = [];
 
+        }
+
+        foreach ($summary['resolved_employee_ids_by_period'] as $affectedPeriod => $employeeMap) {
+            $summary['resolved_employee_ids_by_period'][$affectedPeriod] = array_values(
+                array_map('intval', array_keys($employeeMap))
+            );
         }
 
         Log::info('Import fingerprint selesai.', $summary);
@@ -1132,6 +1163,13 @@ class AttendanceImport implements ToCollection, WithHeadingRow
 
         ];
 
+        // Jika mesin tidak memberikan PIN maupun NIK, nama sumber harus menjadi
+        // bagian hash supaya punch dari orang berbeda tidak saling menimpa.
+        if (trim((string) ($rawLog['pin_mesin'] ?? '')) === ''
+            && trim((string) ($rawLog['nik_mesin'] ?? '')) === '') {
+            $identity[] = self::normalizeFingerprintName((string) ($rawLog['fingerprint_name'] ?? ''));
+        }
+
         return [
 
             'employee_id' => $employeeId,
@@ -1141,6 +1179,8 @@ class AttendanceImport implements ToCollection, WithHeadingRow
             'fingerprint_pin' => self::nullableValue($rawLog['pin_mesin'] ?? null, 50),
 
             'nik' => self::nullableValue($rawLog['nik_mesin'] ?? null, 50),
+
+            'fingerprint_name' => self::nullableValue($rawLog['fingerprint_name'] ?? null, 255),
 
             'scan_at' => $rawLog['scan_at'],
 
@@ -1183,41 +1223,88 @@ class AttendanceImport implements ToCollection, WithHeadingRow
     }
 
     /**
-
-     * Pilih contract history yang efektif pada tanggal absensi.
-
-     * end_date tetap exclusive, mengikuti perilaku sistem sebelumnya.
-
+     * Normalisasi konservatif: menyamakan kapitalisasi, tanda baca, dan spasi.
+     * Tidak menggunakan kemiripan/substring yang dapat menunjuk orang berbeda.
      */
-
-    private static function findHistoryForDate(iterable $histories, string $dateString): ?ContractHistoryLocal
-
+    private static function normalizeFingerprintName(string $name): string
     {
+        $normalized = mb_strtolower(trim($name));
+        $normalized = preg_replace('/[^\pL\pN]+/u', ' ', $normalized) ?? $normalized;
+        $normalized = preg_replace('/\s+/u', ' ', $normalized) ?? $normalized;
 
-        foreach ($histories as $history) {
+        return trim($normalized);
+    }
 
-            $startDate = $history->start_date instanceof Carbon
+    /**
+     * Resolve source name to exactly one employee with exactly one contract
+     * history covering the scan date. Explicit aliases take precedence over
+     * an exact normalized match against employees.full_name.
+     *
+     * @return array{0:?Employee,1:?ContractHistoryLocal,2:string}
+     */
+    private static function resolveByFingerprintName(
+        string $sourceName,
+        string $dateString,
+        Collection $nameMappingsByName,
+        Collection $employeesByNormalizedName
+    ): array {
+        $normalizedName = self::normalizeFingerprintName($sourceName);
 
-                ? $history->start_date->format('Y-m-d')
-
-                : (string) $history->start_date;
-
-            $endDate = $history->end_date instanceof Carbon
-
-                ? $history->end_date->format('Y-m-d')
-
-                : ($history->end_date ? (string) $history->end_date : null);
-
-            if ($startDate !== '' && $startDate <= $dateString && ($endDate === null || $endDate === '' || $endDate > $dateString)) {
-
-                return $history;
-
-            }
-
+        if ($normalizedName === '') {
+            return [null, null, 'not_found'];
         }
 
-        return null;
+        $mappedRows = $nameMappingsByName->get($normalizedName, collect());
+        $candidateEmployees = $mappedRows->isNotEmpty()
+            ? $mappedRows->map(static fn (FingerprintNameMapping $mapping) => $mapping->employee)
+                ->filter()
+                ->unique('id_employee')
+                ->values()
+            : $employeesByNormalizedName->get($normalizedName, collect())->values();
 
+        if ($candidateEmployees->isEmpty()) {
+            return [null, null, 'not_found'];
+        }
+
+        $validCandidates = [];
+        $hasContractButNoMatch = false;
+        $hasOverlappingHistory = false;
+
+        foreach ($candidateEmployees as $candidateEmployee) {
+            $histories = $candidateEmployee->contract?->histories ?? collect();
+            $matches = ContractHistoryResolver::matchingDate($histories, $dateString);
+
+            if ($matches->count() === 1) {
+                $validCandidates[(int) $candidateEmployee->id_employee] = [
+                    'employee' => $candidateEmployee,
+                    'history' => $matches->first(),
+                ];
+            } elseif ($matches->count() > 1) {
+                $hasOverlappingHistory = true;
+            } elseif ($histories->isNotEmpty()) {
+                $hasContractButNoMatch = true;
+            }
+        }
+
+        if (count($validCandidates) === 1) {
+            $candidate = reset($validCandidates);
+            return [$candidate['employee'], $candidate['history'], 'matched'];
+        }
+
+        if (count($validCandidates) > 1 || $hasOverlappingHistory) {
+            return [null, null, 'ambiguous'];
+        }
+
+        return [null, null, $hasContractButNoMatch ? 'no_valid_contract' : 'not_found'];
+    }
+
+    /**
+     * Pilih contract history hanya bila satu baris tepat mencakup tanggal.
+     * start_date, end_date, dan exit_date diperlakukan inclusive.
+     */
+    private static function findHistoryForDate(iterable $histories, string $dateString): ?ContractHistoryLocal
+    {
+        return ContractHistoryResolver::uniqueForDate($histories, $dateString);
     }
 
 }

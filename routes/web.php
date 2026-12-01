@@ -500,6 +500,12 @@ Route::middleware(['auth'])->group(function () {
                 'updateHistory',
             ])->name('period.update');
 
+            // Hapus history hanya melalui controller yang memeriksa payroll dan absensi.
+            Route::delete('{employee}/period/{history}', [
+                ContractLocalController::class,
+                'destroyHistory',
+            ])->whereNumber('history')->name('period.destroy');
+
         });
 
     /*

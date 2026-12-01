@@ -6,10 +6,13 @@
 @section('content')
 @php
     $role = strtolower((string) (auth()->user()->role ?? ''));
-    // Hak edit tetap ditentukan controller dan dibatasi lagi pada role yang diizinkan.
-    $canEditHistory = in_array($role, ['manager_keuangan', 'super_admin'], true)
-        && (bool) ($canEditHistory ?? false);
+    $canEditHistory = (bool) ($canEditHistory ?? false);
     $canSeeFinancial = (bool) ($canViewSensitiveData ?? false);
+    $canEditLevel = (bool) ($canEditLevel ?? false);
+    $canDeleteHistory = (bool) ($canDeleteHistory ?? false);
+    $changeReasonOptions = $changeReasonOptions ?? [];
+    $selectedChangeReason = old('change_reason_option', $selectedChangeReason ?? '');
+    $changeReasonDetail = old('change_reason_detail', $changeReasonDetail ?? '');
 
     $fmt = fn ($value) => $value === null || $value === ''
         ? '-'
@@ -213,7 +216,7 @@
     </section>
 
     @if (!$canEditHistory)
-        <div class="alert alert-info shadow-sm"><i class="fas fa-lock me-2"></i><strong>Mode lihat saja.</strong> Anda dapat melihat informasi riwayat sesuai hak akses, tetapi tidak dapat menyimpannya. Pengeditan riwayat hanya tersedia untuk Manager Keuangan/Super Admin yang mendapat izin dari controller.</div>
+        <div class="alert alert-info shadow-sm"><i class="fas fa-lock me-2"></i><strong>Mode lihat saja.</strong> Anda dapat melihat informasi riwayat sesuai hak akses, tetapi tidak dapat menyimpannya. Pengeditan mengikuti hak akses role. Data gaji/level tetap mengikuti batas kewenangan masing-masing role.</div>
     @else
         <div class="alert alert-warning shadow-sm"><i class="fas fa-user-shield me-2"></i><strong>Akses pengelolaan riwayat aktif.</strong> Koreksi riwayat dapat memengaruhi perhitungan payroll historis. Pastikan tanggal efektif dan nominal sudah benar sebelum menyimpan.</div>
     @endif
@@ -242,10 +245,29 @@
                             $isDate = in_array($field, ['start_date', 'end_date', 'exit_date'], true);
                             $isLong = in_array($field, ['change_reason', 'exit_reason'], true);
                         @endphp
-                        <div class="col-md-6 col-xl-4">
+                        <div class="col-md-6 col-xl-4"
+                             @if ($field === 'change_reason')
+                                 id="historyChangeReasonField"
+                                 style="{{ $canEditHistory && empty($changeReasonOptions[$history->change_type] ?? []) ? 'display:none;' : '' }}"
+                             @endif>
                             <label class="form-label">{{ $label }}</label>
                             @if ($canEditHistory)
-                                @if ($isLong)
+                                @if ($field === 'change_reason')
+                                    <select class="form-select js-history-reason-option" name="change_reason_option" id="history_change_reason_option"
+                                            data-selected="{{ $selectedChangeReason }}"
+                                            @if (!empty($changeReasonOptions[$history->change_type] ?? []) && $history->change_type !== 'contract_renewal') required @endif>
+                                        <option value="">Pilih alasan perubahan</option>
+                                        @foreach (($changeReasonOptions[$history->change_type] ?? []) as $reasonCode => $reasonLabel)
+                                            <option value="{{ $reasonCode }}" @selected($selectedChangeReason === $reasonCode)>{{ $reasonLabel }}</option>
+                                        @endforeach
+                                    </select>
+                                    <div id="historyChangeReasonDetailField" class="mt-2" style="{{ $selectedChangeReason !== '' ? '' : 'display:none;' }}">
+                                        <label class="form-label small" for="history_change_reason_detail">Catatan tambahan</label>
+                                        <textarea class="form-control" name="change_reason_detail" id="history_change_reason_detail" rows="2" maxlength="850"
+                                                  placeholder="Catatan tambahan; wajib diisi jika memilih Lainnya">{{ $changeReasonDetail }}</textarea>
+                                        <small class="text-muted">Opsional, kecuali jika memilih Lainnya.</small>
+                                    </div>
+                                @elseif ($isLong)
                                     <textarea class="form-control" name="{{ $field }}" rows="2">{{ $value }}</textarea>
                                 @elseif ($isDate)
                                     <input class="form-control" type="date" name="{{ $field }}" value="{{ $value ? \Carbon\Carbon::parse($value)->format('Y-m-d') : '' }}" {{ $field === 'start_date' ? 'required' : '' }}>
@@ -256,14 +278,48 @@
                                         @endforeach
                                     </select>
                                 @elseif ($field === 'category')
-                                    <input class="form-control" name="category" maxlength="10" value="{{ $value }}">
-                                @elseif ($field === 'level' || $field === 'pkwt_sequence')
-                                    <input class="form-control" type="number" min="1" {{ $field === 'pkwt_sequence' ? 'max=7' : '' }} name="{{ $field }}" value="{{ $value }}">
+                                    @if ($canEditLevel)
+                                        <input class="form-control" name="category" maxlength="10" value="{{ $value }}">
+                                    @else
+                                        <div class="readonly-value">{{ $value ?? '-' }}</div>
+                                    @endif
+                                @elseif ($field === 'pkwt_sequence')
+                                    <input class="form-control" type="number" min="1" max="7" name="pkwt_sequence" value="{{ $value }}">
                                 @elseif ($field === 'change_type')
-                                    <input class="form-control" name="change_type" value="{{ $value }}">
+                                    <select class="form-select" name="change_type" id="history_change_type" required>
+                                        @foreach (['initial_contract' => 'Kontrak pertama', 'contract_renewal' => 'Perpanjangan kontrak', 'level_up' => 'Kenaikan level', 'level_down' => 'Penurunan level', 'salary_adjustment' => 'Penyesuaian gaji', 'job_promotion' => 'Promosi jabatan', 'job_demotion' => 'Demosi jabatan', 'position_change' => 'Perubahan posisi', 'fingerprint_update' => 'Perubahan fingerprint', 'reward' => 'Reward', 'punishment' => 'Punishment'] as $optValue => $optLabel)
+                                            <option value="{{ $optValue }}" @selected($value === $optValue)>{{ $optLabel }}</option>
+                                        @endforeach
+                                    </select>
+                                @elseif ($field === 'level')
+                                    @if ($canEditLevel)
+                                        <input class="form-control" type="number" min="1" max="99" name="level" value="{{ $value }}">
+                                    @else
+                                        <div class="readonly-value">{{ $value ?? '-' }}</div>
+                                    @endif
+                                @elseif (in_array($field, ['ptkp_status', 'ter_category'], true))
+                                    @if ($canSeeFinancial)
+                                        <input class="form-control" name="{{ $field }}" value="{{ $value }}">
+                                    @else
+                                        <div class="readonly-value">*****</div>
+                                    @endif
                                 @else
                                     <input class="form-control" name="{{ $field }}" value="{{ $value }}" {{ $field === 'job_title' ? 'required' : '' }}>
                                 @endif
+                            @elseif ($field === 'change_reason')
+                                @php
+                                    $readonlyReasonLabel = ($changeReasonOptions[$history->change_type] ?? [])[$selectedChangeReason] ?? null;
+                                @endphp
+                                <div class="readonly-value">
+                                    @if ($history->change_type === 'initial_contract')
+                                        Tidak diperlukan untuk kontrak pertama.
+                                    @else
+                                        {{ $readonlyReasonLabel ?: ($value === null || $value === '' ? '-' : preg_replace('/^\[reason:[a-z0-9_]+\]\s*/', '', (string) $value)) }}
+                                        @if ($changeReasonDetail !== '')
+                                            <div class="mt-2 small">Catatan: {{ $changeReasonDetail }}</div>
+                                        @endif
+                                    @endif
+                                </div>
                             @else
                                 <div class="readonly-value">{{ $isDate ? $date($value) : ($value === null || $value === '' ? '-' : $value) }}</div>
                             @endif
@@ -292,7 +348,7 @@
                 <div class="row g-3 mb-4">
                     @foreach (['BPJS Ketenagakerjaan' => 'is_bpjstk_active', 'BPJS Kesehatan' => 'is_bpjs_health_active', 'Override BPJS manual' => 'use_manual_bpjs'] as $label => $field)
                         <div class="col-md-4"><label class="form-label">{{ $label }}</label>
-                            @if ($canEditHistory)
+                            @if ($canEditHistory && $canSeeFinancial)
                                 <select class="form-select" name="{{ $field }}"><option value="0" @selected(!(bool) old($field, $history->{$field}))>OFF</option><option value="1" @selected((bool) old($field, $history->{$field}))>ON</option></select>
                             @else
                                 <div class="readonly-value">{{ $canSeeFinancial ? ((bool) $history->{$field} ? 'ON' : 'OFF') : '*****' }}</div>
@@ -320,6 +376,77 @@
         </section>
     </form>
 
+    @if ($canDeleteHistory)
+        <form method="POST" action="{{ route('contracts.local.period.destroy', ['employee' => $employee->uuid, 'history' => $history->getKey()]) }}" onsubmit="return confirm('Hapus riwayat ini secara permanen? Penghapusan hanya diizinkan bila belum dipakai payroll atau absensi.');" class="mb-4">
+            @csrf
+            @method('DELETE')
+            <button type="submit" class="btn btn-outline-danger"><i class="fas fa-trash me-2"></i>Hapus History Ini</button>
+        </form>
+    @endif
+
     <div class="security-note"><i class="fas fa-circle-info me-2 text-primary"></i>Koreksi riwayat dapat memengaruhi payroll pada periode yang memakai tanggal dan nominal tersebut. Hak edit juga harus divalidasi di controller; tampilan ini bukan pengganti pemeriksaan izin di server.</div>
 </div>
+
+@if ($canEditHistory)
+<script>
+(function () {
+    const typeSelect = document.getElementById('history_change_type');
+    const reasonField = document.getElementById('historyChangeReasonField');
+    const reasonSelect = document.getElementById('history_change_reason_option');
+    const detailField = document.getElementById('historyChangeReasonDetailField');
+    const detailInput = document.getElementById('history_change_reason_detail');
+    const reasonOptionsByType = @json($changeReasonOptions);
+
+    function syncHistoryReasonDetail() {
+        if (!reasonSelect || !detailInput) return;
+        const hasReason = reasonSelect.value !== '';
+        const isOther = reasonSelect.value === 'other';
+        if (detailField) detailField.style.display = hasReason ? '' : 'none';
+        detailInput.required = isOther;
+        detailInput.placeholder = isOther
+            ? 'Wajib jelaskan alasan yang belum tersedia pada daftar.'
+            : 'Catatan tambahan (opsional).';
+    }
+
+    function syncHistoryReasonOptions(preserveSelection = true) {
+        if (!typeSelect || !reasonSelect) return;
+        const type = typeSelect.value;
+        const options = reasonOptionsByType[type] || {};
+        const hasReasonChoices = Object.keys(options).length > 0;
+        const previous = preserveSelection
+            ? (reasonSelect.value || reasonSelect.dataset.selected || '')
+            : '';
+
+        reasonSelect.innerHTML = '<option value="">Pilih alasan perubahan</option>';
+        Object.entries(options).forEach(([value, label]) => {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            reasonSelect.appendChild(option);
+        });
+
+        reasonSelect.value = Object.prototype.hasOwnProperty.call(options, previous) ? previous : '';
+        reasonSelect.dataset.selected = '';
+
+        // Kontrak pertama tidak mempunyai alasan perubahan. Perpanjangan
+        // boleh mencatat alasan, tetapi tidak diwajibkan.
+        if (reasonField) reasonField.style.display = hasReasonChoices ? '' : 'none';
+        reasonSelect.required = hasReasonChoices && type !== 'contract_renewal';
+
+        if (!hasReasonChoices) {
+            reasonSelect.value = '';
+            if (detailInput) {
+                detailInput.value = '';
+                detailInput.required = false;
+            }
+        }
+        syncHistoryReasonDetail();
+    }
+
+    typeSelect?.addEventListener('change', () => syncHistoryReasonOptions(false));
+    reasonSelect?.addEventListener('change', syncHistoryReasonDetail);
+    syncHistoryReasonOptions(true);
+})();
+</script>
+@endif
 @endsection

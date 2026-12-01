@@ -63,6 +63,9 @@ class PayrollController extends Controller
     private const MAX_CUTOFF_DAY = 28;
 
     private const DEFAULT_STANDARD_WORK_DAYS = 26;
+    // Payroll's existing Sunday-overtime rule divides a normal daily wage by 7.
+    // Use the same normal paid-hours unit for mid-month Contract History proration.
+    private const NORMAL_PAID_HOURS_PER_WORKDAY = 7.0;
     private const DEFAULT_OVERTIME_RATE = 20000;
 
     private const ATTENDANCE_STATUSES = [
@@ -278,6 +281,63 @@ class PayrollController extends Controller
             $basicSalary * ($level * 0.02),
             2
         );
+    }
+
+    /**
+     * Tax uses the latest effective segment for PTKP/TER/exit metadata, but
+     * annualization must retain the beginning of the employee's employment
+     * episode. A mid-year salary or level change must not reset the PPh21
+     * start month to the effective date of that change.
+     */
+    private function payrollTaxContractContext(iterable $histories, $latestHistory, string $period): mixed
+    {
+        if (!$latestHistory) {
+            return null;
+        }
+
+        $context = clone $latestHistory;
+        $periodStart = Carbon::createFromFormat('!Y-m-d', $period . '-01')->startOfMonth();
+        $periodEnd = $periodStart->copy()->endOfMonth();
+        $allHistories = collect($histories)
+            ->filter(static function ($history) use ($periodEnd): bool {
+                return !empty($history->start_date)
+                    && Carbon::parse($history->start_date)->startOfDay()->lte($periodEnd);
+            })
+            ->sortBy(static fn ($history) => (string) $history->start_date)
+            ->values();
+
+        // If there was a completed termination before this payroll month,
+        // start a new tax episode from the first history after that exit.
+        // Otherwise a salary/level change inside the same employment episode
+        // must not reset the employee's annualized PPh21 start month.
+        $priorTermination = $allHistories
+            ->filter(static function ($history) use ($periodStart): bool {
+                if (!ContractHistoryResolver::isTerminationType((string) ($history->employment_type ?? ''))) {
+                    return false;
+                }
+                $effectiveEnd = ContractHistoryResolver::effectiveEnd($history);
+                return $effectiveEnd !== null && $effectiveEnd->lt($periodStart);
+            })
+            ->sortBy(static fn ($history) => ContractHistoryResolver::effectiveEnd($history)?->toDateString() ?? '')
+            ->last();
+
+        $episodeHistories = $allHistories;
+        if ($priorTermination) {
+            $terminationEnd = ContractHistoryResolver::effectiveEnd($priorTermination);
+            $episodeHistories = $allHistories
+                ->filter(static function ($history) use ($terminationEnd): bool {
+                    return $terminationEnd
+                        && Carbon::parse($history->start_date)->startOfDay()->gt($terminationEnd);
+                })
+                ->values();
+        }
+
+        $firstHistoryInEpisode = $episodeHistories->first();
+        if ($firstHistoryInEpisode) {
+            $context->setAttribute('start_date', $firstHistoryInEpisode->start_date);
+        }
+
+        return $context;
     }
 
     private function normalizeCutoffDay(mixed $value): int
@@ -577,6 +637,7 @@ class PayrollController extends Controller
                         'maternity_release_amount',
                         'basic_salary',
                         'allowance',
+                        'contract_proration_details',
                         'overtime_pay',
                         'unpaid_leave',
                         'work_days',
@@ -619,6 +680,30 @@ class PayrollController extends Controller
         AttendanceEmployeeScope::applyPeriodEligibility($employeesQuery, $period);
         AttendanceEmployeeScope::applyForPeriod($employeesQuery, $attendanceScope, $period);
         $employees = $employeesQuery->get();
+
+        foreach ($employees as $employee) {
+            $histories = $employee->contract?->histories ?? collect();
+            $resolution = ContractHistoryResolver::forPayrollPeriod($histories, $period);
+            $employee->setAttribute('payroll_contract_status', $resolution['status']);
+            $employee->setAttribute('payroll_compensation_change', (bool) ($resolution['compensation_change'] ?? false));
+            $employee->setAttribute(
+                'payroll_contract_proration',
+                $resolution['status'] === 'ok'
+                    ? $this->calculateContractProration($resolution['histories'], $period)
+                    : null
+            );
+            $employee->setAttribute('payroll_period_history', $resolution['history'] ?? null);
+            $employee->setAttribute(
+                'payroll_period_tax_history',
+                $resolution['status'] === 'ok'
+                    ? $this->payrollTaxContractContext(
+                        $histories,
+                        $resolution['histories']->last() ?? $resolution['history'] ?? null,
+                        $period
+                    )
+                    : null
+            );
+        }
 
         // Detail scan mentah hanya dimuat pada halaman Security agar jam
         // fingerprint dapat diperiksa tanpa menebak pola masuk/pulang.
@@ -837,6 +922,111 @@ class PayrollController extends Controller
                 'success',
                 "Cut-off periode {$period} diset ke tanggal {$cutoffDay}."
             );
+    }
+
+    /**
+     * Refresh snapshot attendance/gantungan untuk employee yang attendance-nya
+     * berubah karena import fingerprint pada periode yang sudah locked.
+     *
+     * Tidak menghitung ulang basic salary, allowance, gross salary, net salary,
+     * PPh21, BPJS, atau komponen payroll lainnya.
+     */
+    private function refreshLockedPayrollAttendanceSnapshots(
+        string $period,
+        array $employeeIds
+    ): int {
+        $employeeIds = collect($employeeIds)
+            ->map(static fn ($id): int => (int) $id)
+            ->filter(static fn (int $id): bool => $id > 0)
+            ->unique()
+            ->values()
+            ->all();
+
+        if ($employeeIds === []) {
+            return 0;
+        }
+
+        $cutoffDay = $this->getPeriodCutoffDay($period);
+        $holidayMap = $this->getHolidayMap($period);
+        $standardWorkDays = $this->periodStandardWorkDays($period);
+
+        return DB::transaction(function () use (
+            $period,
+            $employeeIds,
+            $cutoffDay,
+            $holidayMap,
+            $standardWorkDays
+        ): int {
+            $payrolls = Payroll::query()
+                ->where('period_month', $period)
+                ->where('is_locked', true)
+                ->whereIn('employee_id', $employeeIds)
+                ->orderBy('id_payroll')
+                ->lockForUpdate()
+                ->get()
+                ->unique('employee_id');
+
+            $employees = Employee::query()
+                ->with('contract.histories')
+                ->whereIn('id_employee', $employeeIds)
+                ->get()
+                ->keyBy('id_employee');
+
+            foreach ($payrolls as $payroll) {
+                $employeeId = (int) $payroll->employee_id;
+                $employee = $employees->get($employeeId);
+                $histories = $employee?->contract?->histories ?? collect();
+
+                $attendanceRecords = $this->loadAttendanceRecords($employeeId, $period);
+                $dailyAttendance = $this->buildEffectiveDailyAttendance(
+                    $attendanceRecords,
+                    $period,
+                    $holidayMap
+                );
+                $attendanceSummary = $this->summarizeAttendance(
+                    $dailyAttendance,
+                    $period,
+                    $cutoffDay
+                );
+                $payrollStandardWorkDays = in_array(
+                    (int) ($payroll->standard_work_days ?? 0),
+                    [26, 27],
+                    true
+                )
+                    ? (float) $payroll->standard_work_days
+                    : $standardWorkDays;
+
+                $gantunganWage = $this->calculateContractAttendanceWageAdjustment(
+                    $attendanceRecords,
+                    $histories,
+                    $period,
+                    $cutoffDay,
+                    $payrollStandardWorkDays,
+                    'on_after_cutoff'
+                );
+                if (!empty($gantunganWage['uncovered_dates'])) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'payrolls' => 'Basis Contract History untuk gantungan payroll terkunci tidak ditemukan pada tanggal '
+                            . implode(', ', array_slice($gantunganWage['uncovered_dates'], 0, 8)) . '.',
+                    ]);
+                }
+
+                $gantunganDays = (float) $gantunganWage['days'];
+                $gantunganDeduction = (float) $gantunganWage['total_deduction'];
+
+                $payroll->update([
+                    'standard_work_days' => $payrollStandardWorkDays,
+                    'daily_attendance' => $dailyAttendance,
+                    'work_days' => $attendanceSummary['total_days'],
+                    'paid_days' => $attendanceSummary['paid_days'],
+                    'unpaid_days' => $attendanceSummary['unpaid_days'],
+                    'gantungan_days' => round($gantunganDays, 1),
+                    'gantungan_deduction' => round($gantunganDeduction, 2),
+                ]);
+            }
+
+            return $payrolls->count();
+        });
     }
 
     // ============================================================
@@ -1070,22 +1260,14 @@ class PayrollController extends Controller
                     );
                 }
 
-                $fingerprintSummary = AttendanceImport::saveSummaryToDatabase($period);
+                [$fingerprintSummary, $snapshotRefreshed] = DB::transaction(function () use ($period): array {
+                    $summary = AttendanceImport::saveSummaryToDatabase($period);
+                    $affectedEmployeeIds = $summary['resolved_employee_ids_by_period'][$period] ?? [];
+                    $refreshed = $this->refreshLockedPayrollAttendanceSnapshots($period, $affectedEmployeeIds);
 
-                return redirect()
-                    ->back()
-                    ->with(
-                        'success',
-                        'File ZIP Absensi ('
-                        . count($extractedFiles)
-                        . ' file) berhasil diproses. Scan mentah: '
-                        . ($fingerprintSummary['raw_logs_processed'] ?? 0)
-                        . '; Alpha otomatis: '
-                        . ($fingerprintSummary['auto_alpha'] ?? 0)
-                        . '; belum cocok ke karyawan: '
-                        . ($fingerprintSummary['raw_logs_unmatched'] ?? 0)
-                        . '.'
-                    );
+                    return [$summary, $refreshed];
+                });
+
             }
 
             // Coba kenali workbook payroll hasil export terlebih dahulu.
@@ -1136,17 +1318,33 @@ class PayrollController extends Controller
                 $file
             );
 
-            $fingerprintSummary = AttendanceImport::saveSummaryToDatabase($period);
+            [$fingerprintSummary, $snapshotRefreshed] = DB::transaction(function () use ($period): array {
+                    $summary = AttendanceImport::saveSummaryToDatabase($period);
+                    $affectedEmployeeIds = $summary['resolved_employee_ids_by_period'][$period] ?? [];
+                    $refreshed = $this->refreshLockedPayrollAttendanceSnapshots($period, $affectedEmployeeIds);
+
+                    return [$summary, $refreshed];
+                });
 
             return redirect()
                 ->back()
                 ->with(
                     'success',
-                    'File absensi fingerprint berhasil diimpor. Scan mentah diproses: '
+                    'File absensi fingerprint berhasil diimpor. Scan mentah: '
                     . ($fingerprintSummary['raw_logs_processed'] ?? 0)
-                    . '; Alpha otomatis: '
-                    . ($fingerprintSummary['auto_alpha'] ?? 0)
-                    . '; belum cocok ke karyawan: '
+                    . '; dummy Cut Off diganti: '
+                    . ($fingerprintSummary['replaced_cutoff_auto'] ?? 0)
+                    . '; record diperbarui: '
+                    . ($fingerprintSummary['updated'] ?? 0)
+                    . '; record baru: '
+                    . ($fingerprintSummary['inserted'] ?? 0)
+                    . '; manual dilindungi: '
+                    . ($fingerprintSummary['skipped_manual'] ?? 0)
+                    . '; dilewati karena periode berikutnya terkunci: '
+                    . ($fingerprintSummary['skipped_next_period_locked'] ?? 0)
+                    . '; snapshot payroll disegarkan: '
+                    . $snapshotRefreshed
+                    . '; scan tidak cocok: '
                     . ($fingerprintSummary['raw_logs_unmatched'] ?? 0)
                     . '.'
                 );
@@ -1348,35 +1546,41 @@ class PayrollController extends Controller
         // Resolve historical contract by the selected payroll month. Current
         // pointer is deliberately not used for a past period.
         $periodContractMap = [];
+        $periodHistoryItemsMap = [];
+        $periodTaxContractMap = [];
+        $periodProrationMap = [];
         $contractIssues = [];
 
         foreach ($employees as $employeeId => $employee) {
             $histories = $employee->contract?->histories ?? collect();
             $resolution = ContractHistoryResolver::forPayrollPeriod($histories, $period);
 
-            if ($existingPeriodLocked && $resolution['status'] === 'compensation_change') {
-                // A locked payroll already has a stored monthly salary snapshot;
-                // attendance-only edits do not recompute that snapshot.
-                $periodHistory = ContractHistoryResolver::forPeriod($histories, $period);
-                if ($periodHistory) {
-                    $periodContractMap[(int) $employeeId] = $periodHistory;
-                    continue;
-                }
-            }
-
             if ($resolution['status'] !== 'ok') {
                 $reason = match ($resolution['status']) {
                     'no_history' => 'tidak ada Contract History yang mencakup periode',
                     'gap' => 'terdapat jeda antar-Contract History di dalam periode',
                     'overlap' => 'terdapat Contract History yang overlap',
-                    'compensation_change' => 'ada perubahan basis gaji/tunjangan/komponen payroll di tengah bulan; belum ada aturan prorata',
                     default => 'Contract History perlu diperiksa',
                 };
                 $contractIssues[] = $employee->full_name . ': ' . $reason;
                 continue;
             }
 
-            $periodContractMap[(int) $employeeId] = $resolution['history'];
+            $proration = $this->calculateContractProration($resolution['histories'], $period);
+            if (($proration['period_total_hours'] ?? 0) <= 0 || empty($proration['segments'])) {
+                $contractIssues[] = $employee->full_name . ': tidak ada jam kerja normal yang dapat menjadi dasar prorata pada periode ini';
+                continue;
+            }
+
+            $key = (int) $employeeId;
+            $periodContractMap[$key] = $resolution['history'];
+            $periodHistoryItemsMap[$key] = $resolution['histories'];
+            $periodTaxContractMap[$key] = $this->payrollTaxContractContext(
+                $histories,
+                $resolution['histories']->last() ?? $resolution['history'],
+                $period
+            );
+            $periodProrationMap[$key] = $proration;
         }
 
         // Do not let one employee awaiting an HR decision block payroll for
@@ -1512,25 +1716,23 @@ class PayrollController extends Controller
 
                         // CM rows are generated and owned by the maternity scheduler.
                         // A locked-period edit may not convert or delete their source.
+                        // Ambil row aktual dan kunci row selama transaksi agar tidak dibaca
+                        // sebagai status lama ketika ada proses import bersamaan.
                         $existingAttendance = AttendanceRecord::query()
                             ->where('employee_id', $empId)
                             ->whereDate('attendance_date', $dateString)
+                            ->lockForUpdate()
                             ->first();
 
+                        // Record maternity dimiliki scheduler CM dan tidak boleh disentuh form ini.
                         if (strtolower((string) ($existingAttendance?->source ?? '')) === 'maternity') {
                             continue;
                         }
 
                         if ($normalizedStatus === 'HB') {
-
-                            AttendanceRecord::where(
-                                'employee_id',
-                                $empId
-                            )
-                                ->where(
-                                    'attendance_date',
-                                    $dateString
-                                )
+                            AttendanceRecord::query()
+                                ->where('employee_id', $empId)
+                                ->where('attendance_date', $dateString)
                                 ->where(function ($query) {
                                     $query->whereNull('source')
                                         ->orWhere('source', '!=', 'maternity');
@@ -1541,21 +1743,22 @@ class PayrollController extends Controller
                         }
 
                         if ($normalizedStatus === '') {
-
-                            AttendanceRecord::where(
-                                'employee_id',
-                                $empId
-                            )
-                                ->where(
-                                    'attendance_date',
-                                    $dateString
-                                )
+                            AttendanceRecord::query()
+                                ->where('employee_id', $empId)
+                                ->where('attendance_date', $dateString)
                                 ->where(function ($query) {
                                     $query->whereNull('source')
                                         ->orWhere('source', '!=', 'maternity');
                                 })
                                 ->delete();
 
+                            continue;
+                        }
+
+                        // Semua select tanggal tetap dikirim browser saat form disimpan.
+                        // Jika status tidak berubah, jangan mengubah source.
+                        $currentStatus = strtoupper(trim((string) ($existingAttendance?->status ?? '')));
+                        if ($existingAttendance && $currentStatus === $normalizedStatus) {
                             continue;
                         }
 
@@ -1639,37 +1842,31 @@ class PayrollController extends Controller
                             $cutoffDay
                         );
 
-                    $gantunganDays =
-                        $this->calculateCurrentGantungan(
-                            $attendanceRecords,
-                            $cutoffDay
-                        );
-
-                    $basicSalary =
-                        (float) ($payroll->basic_salary ?? 0);
-
-                    $allowance =
-                        (float) ($payroll->allowance ?? 0);
-
                     $payrollStandardWorkDays =
                         in_array((int) ($payroll->standard_work_days ?? 0), [26, 27], true)
                             ? (float) $payroll->standard_work_days
                             : $standardWorkDays;
 
-                    $gantunganDeduction =
-                        $payrollStandardWorkDays > 0
-                            ? (
-                                (
-                                    $basicSalary
-                                    +
-                                    $allowance
-                                )
-                                /
-                                $payrollStandardWorkDays
-                            )
-                            *
-                            $gantunganDays
-                            : 0;
+                    $lockedEmployee = $employees->get($empId);
+                    $lockedHistories = $lockedEmployee?->contract?->histories ?? collect();
+                    $gantunganWage = $this->calculateContractAttendanceWageAdjustment(
+                        $attendanceRecords,
+                        $lockedHistories,
+                        $period,
+                        $cutoffDay,
+                        $payrollStandardWorkDays,
+                        'on_after_cutoff'
+                    );
+                    if (!empty($gantunganWage['uncovered_dates'])) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'payrolls' => ($lockedEmployee?->full_name ?? 'Karyawan')
+                                . ': basis Contract History gantungan tidak ditemukan pada tanggal '
+                                . implode(', ', array_slice($gantunganWage['uncovered_dates'], 0, 8)) . '.',
+                        ]);
+                    }
+
+                    $gantunganDays = (float) $gantunganWage['days'];
+                    $gantunganDeduction = (float) $gantunganWage['total_deduction'];
 
                     $payroll->update([
                         'standard_work_days' =>
@@ -1853,7 +2050,10 @@ class PayrollController extends Controller
             $overtimeRate,
             $canEditFinancial,
             $currentHolidayMap,
-            $periodContractMap
+            $periodContractMap,
+            $periodHistoryItemsMap,
+            $periodTaxContractMap,
+            $periodProrationMap
         ) {
 
             foreach (
@@ -1871,9 +2071,14 @@ class PayrollController extends Controller
                         $empId
                     );
 
-                $contract = $periodContractMap[$empId] ?? null;
+                $contract = $periodTaxContractMap[$empId]
+                    ?? $periodContractMap[$empId]
+                    ?? null;
+                $contractHistories = $periodHistoryItemsMap[$empId]
+                    ?? ($employee?->contract?->histories ?? collect());
+                $contractProration = $periodProrationMap[$empId] ?? null;
 
-                if (!$employee || !$contract) {
+                if (!$employee || !$contract || !$contractProration) {
                     continue;
                 }
 
@@ -2210,109 +2415,56 @@ class PayrollController extends Controller
                 // SALARY
                 // ====================================================
 
-                $basicSalary =
-                    (float) $contract->basic_salary;
-
-                $allowance =
-                    $this->calculateAllowance(
-                        $contract
-                    );
+                // Monthly salary bases are the sum of effective-hours portions
+                // from every Contract History segment in this payroll month.
+                $basicSalary = (float) $contractProration['basic_salary'];
+                $allowance = (float) $contractProration['allowance'];
 
                 // ====================================================
-                // CURRENT UNPAID
+                // CURRENT UNPAID / GANTUNGAN BY EFFECTIVE CONTRACT DATE
                 // ====================================================
+                $unpaidLeave = (float) $summary['current_unpaid_days'];
+                $unpaidWage = $this->calculateContractAttendanceWageAdjustment(
+                    $attendanceRecords,
+                    $contractHistories,
+                    $period,
+                    $cutoffDay,
+                    $standardWorkDays,
+                    'before_cutoff'
+                );
+                if (!empty($unpaidWage['uncovered_dates'])) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'payrolls' => $employee->full_name
+                            . ': ada absensi tanpa Contract History yang berlaku pada tanggal '
+                            . implode(', ', array_slice($unpaidWage['uncovered_dates'], 0, 8))
+                            . '. Perbaiki timeline sebelum menghitung payroll.',
+                    ]);
+                }
 
-                $unpaidLeave =
-                    $summary[
-                        'current_unpaid_days'
-                    ];
+                $basicSalaryDeduction = (float) $unpaidWage['basic_deduction'];
+                $allowanceDeduction = (float) $unpaidWage['allowance_deduction'];
+                $netBasicSalary = max(0, $basicSalary - $basicSalaryDeduction);
+                $netAllowance = max(0, $allowance - $allowanceDeduction);
 
-                // ====================================================
-                // CURRENT GANTUNGAN
-                //
-                // SOURCE:
-                // attendance_records
-                //
-                // BUKAN:
-                // daily_attendance snapshot
-                // ====================================================
+                $gantunganWage = $this->calculateContractAttendanceWageAdjustment(
+                    $attendanceRecords,
+                    $contractHistories,
+                    $period,
+                    $cutoffDay,
+                    $standardWorkDays,
+                    'on_after_cutoff'
+                );
+                if (!empty($gantunganWage['uncovered_dates'])) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'payrolls' => $employee->full_name
+                            . ': ada absensi gantungan tanpa Contract History yang berlaku pada tanggal '
+                            . implode(', ', array_slice($gantunganWage['uncovered_dates'], 0, 8))
+                            . '. Perbaiki timeline sebelum menghitung payroll.',
+                    ]);
+                }
 
-                $gantunganDays =
-                    $this->calculateCurrentGantungan(
-                        $attendanceRecords,
-                        $cutoffDay
-                    );
-
-                // ====================================================
-                // POTONGAN ABSEN CURRENT
-                //
-                // Hanya A/I/S/H0.5 < cutoff.
-                // ====================================================
-
-                $basicSalaryDeduction =
-                    $standardWorkDays > 0
-                        ? (
-                            (
-                                $basicSalary
-                                /
-                                $standardWorkDays
-                            )
-                            *
-                            $unpaidLeave
-                        )
-                        : 0;
-
-                $allowanceDeduction =
-                    $standardWorkDays > 0
-                        ? (
-                            (
-                                $allowance
-                                /
-                                $standardWorkDays
-                            )
-                            *
-                            $unpaidLeave
-                        )
-                        : 0;
-
-                $netBasicSalary =
-                    max(
-                        0,
-                        $basicSalary
-                        -
-                        $basicSalaryDeduction
-                    );
-
-                $netAllowance =
-                    max(
-                        0,
-                        $allowance
-                        -
-                        $allowanceDeduction
-                    );
-
-                // ====================================================
-                // NOMINAL CURRENT GANTUNGAN
-                //
-                // Disimpan sekarang.
-                //
-                // TIDAK dipotong sekarang.
-                // ====================================================
-
-                $gantunganDeduction =
-                    $standardWorkDays > 0
-                        ? (
-                            (
-                                $basicSalary
-                                +
-                                $allowance
-                            )
-                            /
-                            $standardWorkDays
-                        )
-                        *
-                        $gantunganDays
-                        : 0;
+                $gantunganDays = (float) $gantunganWage['days'];
+                $gantunganDeduction = (float) $gantunganWage['total_deduction'];
 
                 // ====================================================
                 // PREVIOUS GANTUNGAN
@@ -2456,29 +2608,34 @@ class PayrollController extends Controller
                         1
                     );
 
-                $dailyWage =
-                    $standardWorkDays > 0
-                        ? (
-                            ($basicSalary + $allowance)
-                            / $standardWorkDays
-                        )
-                        : 0;
-
                 $sundayOvertimePay = 0.0;
 
-                foreach ($sundayOvertimeDetails as $hours) {
+                foreach ($sundayOvertimeDetails as $overtimeDate => $hours) {
                     $hours = (float) $hours;
+                    $overtimeHistory = ContractHistoryResolver::uniqueForDate(
+                        $contractHistories,
+                        (string) $overtimeDate
+                    );
+
+                    if (!$overtimeHistory) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'payrolls' => $employee->full_name
+                                . ': basis kontrak untuk lembur Minggu tanggal '
+                                . Carbon::parse((string) $overtimeDate)->format('d/m/Y')
+                                . ' tidak ditemukan atau bertumpuk.',
+                        ]);
+                    }
+
+                    $overtimeDailyWage = $standardWorkDays > 0
+                        ? (((float) $overtimeHistory->basic_salary + $this->calculateAllowance($overtimeHistory)) / $standardWorkDays)
+                        : 0.0;
 
                     if ($hours <= 7) {
-                        $sundayOvertimePay +=
-                            ($dailyWage / 7)
-                            * $hours
-                            * 2;
+                        $sundayOvertimePay += ($overtimeDailyWage / self::NORMAL_PAID_HOURS_PER_WORKDAY) * $hours * 2;
                     } else {
                         // Belum ada ketentuan khusus untuk >7 jam.
                         // Gunakan perhitungan lama untuk seluruh jam pada tanggal itu.
-                        $sundayOvertimePay +=
-                            $hours * $overtimeRate;
+                        $sundayOvertimePay += $hours * $overtimeRate;
                     }
                 }
 
@@ -2649,82 +2806,49 @@ class PayrollController extends Controller
                 $taxableGrossSalary = max(0, $grossSalary);
 
                 // ====================================================
-                // BPJS
+                // BPJS - PRORATA PER CONTRACT HISTORY SEGMENT
+                // ====================================================
+                // BPJS basis follows the monthly wage components belonging to
+                // each effective segment. Manual overrides are also weighted
+                // by the segment's share of normal paid hours in this month.
                 // ====================================================
 
-                $isBpjsOverride =
-                    (bool) (
-                        $contract
-                            ->use_manual_bpjs
-                        ?? false
+                $bpjsTkDeduction = 0.0;
+                $bpjsKsDeduction = 0.0;
+                $isBpjsOverride = false;
+
+                foreach ($contractProration['segments'] as $segment) {
+                    $ratio = (float) ($segment['proration_ratio'] ?? 0);
+                    if ($ratio <= 0) {
+                        continue;
+                    }
+
+                    if (!empty($segment['use_manual_bpjs'])) {
+                        $isBpjsOverride = true;
+                        $bpjsTkDeduction += (float) ($segment['manual_bpjs_tk_employee'] ?? 0) * $ratio;
+                        $bpjsKsDeduction += (float) ($segment['manual_bpjs_ks_employee'] ?? 0) * $ratio;
+                        continue;
+                    }
+
+                    $segmentWageBase = max(
+                        0,
+                        (float) ($segment['prorated_basic_salary'] ?? 0)
+                        + (float) ($segment['prorated_allowance'] ?? 0)
                     );
 
-                if ($isBpjsOverride) {
+                    if (!empty($segment['is_bpjstk_active'])) {
+                        $bpjsTkDeduction += $segmentWageBase * $tkRate;
+                    }
 
-                    $bpjsTkDeduction =
-                        (float) (
-                            $contract
-                                ->manual_bpjs_tk_employee
-                            ?? 0
-                        );
-
-                    $bpjsKsDeduction =
-                        (float) (
-                            $contract
-                                ->manual_bpjs_ks_employee
-                            ?? 0
-                        );
-
-                } else {
-
-                    /*
-                     * BPJS employee contribution base:
-                     * upah sebulan = gaji pokok + tunjangan tetap.
-                     *
-                     * Contract payroll menggunakan Tunj. Jabatan sebagai
-                     * tunjangan tetap bulanan, sehingga basis BPJS memakai
-                     * basic salary + allowance.
-                     */
-                    $bpjsWageBase =
-                        max(
-                            0,
-                            $basicSalary
-                            +
-                            $allowance
-                        );
-
-                    $bpjsTkDeduction =
-                        (
-                            $contract
-                                ->is_bpjstk_active
-                            ?? false
-                        )
-                            ? (
-                                $bpjsWageBase
-                                *
-                                $tkRate
-                            )
-                            : 0;
-
-                    $basisBpjsKs =
-                        min(
-                            $bpjsWageBase,
-                            $ksCap
-                        );
-
-                    $bpjsKsDeduction =
-                        (
-                            $contract
-                                ->is_bpjs_health_active
-                            ?? false
-                        )
-                            ? (
-                                $basisBpjsKs
-                                *
-                                $ksRate
-                            )
-                            : 0;
+                    if (!empty($segment['is_bpjs_health_active'])) {
+                        // The health contribution cap is monthly; its cap is
+                        // prorated by the same share as the segment's salary.
+                        $bpjsKsDeduction += min($segmentWageBase, $ksCap * $ratio) * $ksRate;
+                    }
                 }
+
+                $bpjsTkDeduction = round($bpjsTkDeduction, 2);
+                $bpjsKsDeduction = round($bpjsKsDeduction, 2);
 
                 // ====================================================
                 // PPH 21
@@ -3009,6 +3133,17 @@ class PayrollController extends Controller
                     $payload
                 );
 
+                // Keep the exact history IDs, effective dates, normal paid
+                // hours, monthly rates, and prorated amounts for audit/export.
+                DB::table('payrolls')
+                    ->where('id_payroll', $savedPayroll->id_payroll)
+                    ->update([
+                        'contract_proration_details' => json_encode(
+                            $contractProration['segments'],
+                            JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR
+                        ),
+                    ]);
+
                 // Record per-day salary snapshots for every CM day actually
                 // withheld by this payroll. HRD verification can then settle
                 // exactly these amounts without guessing from monthly totals.
@@ -3060,6 +3195,206 @@ class PayrollController extends Controller
                 ]
             )
             ->with('success', $successMessage);
+    }
+
+    /**
+     * Allocate each monthly Contract History salary by its share of normal
+     * paid hours in the selected month.
+     *
+     * Schedule rule used by this payroll code:
+     * - Sunday is the weekly rest day (consistent with the calendar/overtime code).
+     * - Every other calendar day represents 7 normal paid hours.
+     * - Public holidays remain paid salary time for monthly employees.
+     * - Actual attendance/absence is NOT used as the proration denominator.
+     *
+     * The monthly denominator is the actual normal paid-hours calendar for
+     * that month, so a full-month contract always receives exactly its full
+     * monthly salary, including in February or a month with public holidays.
+     */
+    private function calculateContractProration(iterable $histories, string $period): array
+    {
+        $periodStart = Carbon::createFromFormat('!Y-m-d', $period . '-01')->startOfMonth();
+        $periodEnd = $periodStart->copy()->endOfMonth();
+        $hoursPerWorkday = self::NORMAL_PAID_HOURS_PER_WORKDAY;
+
+        $periodWorkdays = 0;
+        for ($date = $periodStart->copy(); $date->lte($periodEnd); $date->addDay()) {
+            if (!$date->isSunday()) {
+                $periodWorkdays++;
+            }
+        }
+
+        $periodTotalHours = $periodWorkdays * $hoursPerWorkday;
+        if ($periodTotalHours <= 0) {
+            return [
+                'period' => $period,
+                'hours_per_workday' => $hoursPerWorkday,
+                'period_workdays' => $periodWorkdays,
+                'period_total_hours' => 0.0,
+                'covered_hours' => 0.0,
+                'basic_salary' => 0.0,
+                'allowance' => 0.0,
+                'segments' => [],
+            ];
+        }
+
+        $items = collect($histories)
+            ->filter(static fn ($history) => !empty($history->start_date))
+            ->sortBy(static fn ($history) => (string) $history->start_date)
+            ->values();
+
+        $segments = [];
+        $totalBasic = 0.0;
+        $totalAllowance = 0.0;
+        $coveredHours = 0.0;
+
+        foreach ($items as $history) {
+            $historyStart = Carbon::parse($history->start_date)->startOfDay();
+            $historyEnd = ContractHistoryResolver::effectiveEnd($history);
+            $segmentStart = $historyStart->gt($periodStart) ? $historyStart->copy() : $periodStart->copy();
+            $segmentEnd = $historyEnd && $historyEnd->lt($periodEnd)
+                ? $historyEnd->copy()
+                : $periodEnd->copy();
+
+            if ($segmentStart->gt($segmentEnd)) {
+                continue;
+            }
+
+            $segmentWorkdays = 0;
+            for ($date = $segmentStart->copy(); $date->lte($segmentEnd); $date->addDay()) {
+                if (!$date->isSunday()) {
+                    $segmentWorkdays++;
+                }
+            }
+
+            $segmentHours = $segmentWorkdays * $hoursPerWorkday;
+            if ($segmentHours <= 0) {
+                continue;
+            }
+
+            $ratio = $segmentHours / $periodTotalHours;
+            $monthlyBasic = max(0, (float) ($history->basic_salary ?? 0));
+            // Keep the existing payroll formula authoritative: basic salary x level x 2%.
+            $monthlyAllowance = max(0, (float) $this->calculateAllowance($history));
+            // Round each segment before accumulating so the stored audit rows
+            // add up exactly to the monthly payroll snapshot (2 decimal places).
+            $proratedBasic = round($monthlyBasic * $ratio, 2);
+            $proratedAllowance = round($monthlyAllowance * $ratio, 2);
+
+            $segments[] = [
+                'contract_history_id' => (int) ($history->id_contract_history ?? 0),
+                'change_type' => (string) ($history->change_type ?? ''),
+                'change_reason' => (string) ($history->change_reason ?? ''),
+                'job_title' => (string) ($history->job_title ?? ''),
+                'department' => (string) ($history->department ?? ''),
+                'placement_area' => (string) ($history->placement_area ?? ''),
+                'employment_type' => (string) ($history->employment_type ?? ''),
+                'level' => $history->level,
+                'category' => $history->category,
+                'start_date' => $segmentStart->toDateString(),
+                'end_date' => $segmentEnd->toDateString(),
+                'monthly_basic_salary' => round($monthlyBasic, 2),
+                'monthly_allowance' => round($monthlyAllowance, 2),
+                'scheduled_workdays' => $segmentWorkdays,
+                'scheduled_hours' => round($segmentHours, 2),
+                'period_total_hours' => round($periodTotalHours, 2),
+                'proration_ratio' => round($ratio, 10),
+                'prorated_basic_salary' => round($proratedBasic, 2),
+                'prorated_allowance' => round($proratedAllowance, 2),
+                'is_bpjstk_active' => (bool) ($history->is_bpjstk_active ?? false),
+                'is_bpjs_health_active' => (bool) ($history->is_bpjs_health_active ?? false),
+                'use_manual_bpjs' => (bool) ($history->use_manual_bpjs ?? false),
+                'manual_bpjs_tk_employee' => round((float) ($history->manual_bpjs_tk_employee ?? 0), 2),
+                'manual_bpjs_ks_employee' => round((float) ($history->manual_bpjs_ks_employee ?? 0), 2),
+                'manual_bpjs_company' => round((float) ($history->manual_bpjs_company ?? 0), 2),
+                'ptkp_status' => (string) ($history->ptkp_status ?? ''),
+                'ter_category' => (string) ($history->ter_category ?? ''),
+            ];
+
+            $totalBasic += $proratedBasic;
+            $totalAllowance += $proratedAllowance;
+            $coveredHours += $segmentHours;
+        }
+
+        return [
+            'period' => $period,
+            'hours_per_workday' => $hoursPerWorkday,
+            'period_workdays' => $periodWorkdays,
+            'period_total_hours' => round($periodTotalHours, 2),
+            'covered_hours' => round($coveredHours, 2),
+            'basic_salary' => round($totalBasic, 2),
+            'allowance' => round($totalAllowance, 2),
+            'segments' => $segments,
+        ];
+    }
+
+    /**
+     * Calculate unpaid absence or carry-over deductions using the Contract
+     * History effective on each absence date. This prevents a mid-month
+     * salary/level change from applying one blended daily rate to all absences.
+     *
+     * $phase = before_cutoff (current deduction) or on_after_cutoff (gantungan).
+     */
+    private function calculateContractAttendanceWageAdjustment(
+        iterable $attendanceRecords,
+        iterable $histories,
+        string $period,
+        int $cutoffDay,
+        float $standardWorkDays,
+        string $phase
+    ): array {
+        $days = 0.0;
+        $basicDeduction = 0.0;
+        $allowanceDeduction = 0.0;
+        $uncoveredDates = [];
+        $divisor = max(1.0, $standardWorkDays);
+
+        foreach ($attendanceRecords as $record) {
+            $status = $this->normalizeAttendanceStatus($record->status ?? null);
+            $fraction = match ($status) {
+                'A', 'I', 'S' => 1.0,
+                'H0.5' => 0.5,
+                default => 0.0,
+            };
+            if ($fraction <= 0) {
+                continue;
+            }
+
+            $recordDate = $record->attendance_date instanceof Carbon
+                ? $record->attendance_date->copy()->startOfDay()
+                : Carbon::parse($record->attendance_date)->startOfDay();
+            if ($recordDate->format('Y-m') !== $period) {
+                continue;
+            }
+
+            $day = (int) $recordDate->format('d');
+            $inPhase = $phase === 'before_cutoff'
+                ? $day < $cutoffDay
+                : ($phase === 'on_after_cutoff' ? $day >= $cutoffDay : true);
+            if (!$inPhase) {
+                continue;
+            }
+
+            $history = ContractHistoryResolver::uniqueForDate($histories, $recordDate);
+            if (!$history) {
+                $uncoveredDates[] = $recordDate->format('d/m/Y');
+                continue;
+            }
+
+            $monthlyBasic = max(0, (float) ($history->basic_salary ?? 0));
+            $monthlyAllowance = max(0, (float) $this->calculateAllowance($history));
+            $days += $fraction;
+            $basicDeduction += ($monthlyBasic / $divisor) * $fraction;
+            $allowanceDeduction += ($monthlyAllowance / $divisor) * $fraction;
+        }
+
+        return [
+            'days' => round($days, 1),
+            'basic_deduction' => round($basicDeduction, 2),
+            'allowance_deduction' => round($allowanceDeduction, 2),
+            'total_deduction' => round($basicDeduction + $allowanceDeduction, 2),
+            'uncovered_dates' => array_values(array_unique($uncoveredDates)),
+        ];
     }
 
     // ============================================================
@@ -3557,39 +3892,30 @@ class PayrollController extends Controller
             ];
         }
 
-        $basicSalary =
-            (float) (
-                $previousPayroll?->basic_salary
-                ??
-                $previousPeriodHistory?->basic_salary
-                ?? 0
-            );
+        $historiesForPreviousPeriod = $employee->contract?->histories ?? collect();
+        $previousGantunganWage = $this->calculateContractAttendanceWageAdjustment(
+            $records,
+            $historiesForPreviousPeriod,
+            $previousPeriod,
+            (int) $previousCutoffDay,
+            $standardWorkDays,
+            'on_after_cutoff'
+        );
 
-        $allowance =
-            (float) (
-                $previousPayroll?->allowance
-                ??
-                $previousPeriodHistory?->allowance
-                ?? 0
-            );
+        if (!empty($previousGantunganWage['uncovered_dates'])) {
+            return [
+                'days' => round($gantunganDays, 1),
+                'deduction' => 0.0,
+                'cutoff_day' => $previousCutoffDay,
+                'basic_salary' => (float) ($previousPayroll?->basic_salary ?? 0),
+                'allowance' => (float) ($previousPayroll?->allowance ?? 0),
+                'basis_missing' => true,
+            ];
+        }
 
-        $dailyRate =
-            $standardWorkDays > 0
-                ? (
-                    (
-                        $basicSalary
-                        +
-                        $allowance
-                    )
-                    /
-                    $standardWorkDays
-                )
-                : 0;
-
-        $deduction =
-            $dailyRate
-            *
-            $gantunganDays;
+        $basicSalary = (float) ($previousPayroll?->basic_salary ?? $previousPeriodHistory?->basic_salary ?? 0);
+        $allowance = (float) ($previousPayroll?->allowance ?? $previousPeriodHistory?->allowance ?? 0);
+        $deduction = (float) $previousGantunganWage['total_deduction'];
 
         return [
             'days' =>
@@ -5374,43 +5700,89 @@ class PayrollController extends Controller
         $contract,
         string $period
     ): array {
-        $basic = max(0, (float) ($contract->basic_salary ?? 0));
-        $level = (int) ($contract->level ?? 0);
-        $allowance = $basic > 0 && $level > 0
-            ? round($basic * ($level * 0.02), 2)
-            : 0.0;
+        // CM verification can happen before a monthly Payroll row exists.
+        // It must use the exact same effective-hours proration as normal
+        // payroll when salary/level changes during this month.
+        $employee->loadMissing('contract.histories');
+        $histories = $employee->contract?->histories ?? collect();
+        $resolution = ContractHistoryResolver::forPayrollPeriod($histories, $period);
+
+        if ($resolution['status'] !== 'ok') {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'maternity_case' => sprintf(
+                    'Contract History untuk estimasi akrual CM periode %s belum valid (%s). Perbaiki timeline sebelum verifikasi.',
+                    $period,
+                    $resolution['status']
+                ),
+            ]);
+        }
+
+        $proration = $this->calculateContractProration($resolution['histories'], $period);
+        if (($proration['period_total_hours'] ?? 0) <= 0 || empty($proration['segments'])) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'maternity_case' => "Tidak ada jam kerja normal untuk menghitung estimasi akrual CM periode {$period}.",
+            ]);
+        }
+
+        $basic = max(0, (float) $proration['basic_salary']);
+        $allowance = max(0, (float) $proration['allowance']);
         $gross = round($basic + $allowance, 2);
 
         $tkRate = (float) CompanySetting::get('bpjs_tk_employee_rate', 2.0) / 100;
         $ksRate = (float) CompanySetting::get('bpjs_ks_employee_rate', 1.0) / 100;
         $ksCap = (float) CompanySetting::get('bpjs_ks_max_cap', 12000000);
+        $bpjsTk = 0.0;
+        $bpjsKs = 0.0;
 
-        if ((bool) ($contract->use_manual_bpjs ?? false)) {
-            $bpjsTk = max(0, (float) ($contract->manual_bpjs_tk_employee ?? 0));
-            $bpjsKs = max(0, (float) ($contract->manual_bpjs_ks_employee ?? 0));
-        } else {
-            $bpjsTk = (bool) ($contract->is_bpjstk_active ?? false)
-                ? $gross * $tkRate
-                : 0.0;
-            $bpjsKs = (bool) ($contract->is_bpjs_health_active ?? false)
-                ? min($gross, $ksCap) * $ksRate
-                : 0.0;
+        foreach ($proration['segments'] as $segment) {
+            $ratio = (float) ($segment['proration_ratio'] ?? 0);
+            if ($ratio <= 0) {
+                continue;
+            }
+
+            if (!empty($segment['use_manual_bpjs'])) {
+                $bpjsTk += (float) ($segment['manual_bpjs_tk_employee'] ?? 0) * $ratio;
+                $bpjsKs += (float) ($segment['manual_bpjs_ks_employee'] ?? 0) * $ratio;
+                continue;
+            }
+
+            $segmentWageBase = max(
+                0,
+                (float) ($segment['prorated_basic_salary'] ?? 0)
+                + (float) ($segment['prorated_allowance'] ?? 0)
+            );
+
+            if (!empty($segment['is_bpjstk_active'])) {
+                $bpjsTk += $segmentWageBase * $tkRate;
+            }
+
+            if (!empty($segment['is_bpjs_health_active'])) {
+                $bpjsKs += min($segmentWageBase, $ksCap * $ratio) * $ksRate;
+            }
         }
 
         $bpjsTk = round($bpjsTk, 2);
         $bpjsKs = round($bpjsKs, 2);
 
-        if ($this->isPph21FinalPeriod($period, $contract)) {
+        // TER remains a single monthly withholding on aggregate monthly gross.
+        // Use the last effective segment's PTKP/TER metadata for this month,
+        // matching the ordinary PayrollController::store path.
+        $taxHistory = $this->payrollTaxContractContext(
+            $histories,
+            $resolution['histories']->last() ?? $contract,
+            $period
+        );
+        if ($this->isPph21FinalPeriod($period, $taxHistory)) {
             $pph21 = $this->calculateFinalPph21(
                 $employee,
-                $contract,
+                $taxHistory,
                 $period,
                 $gross,
                 $bpjsTk
             );
         } else {
             $rate = $this->calculateTerRateByCategory(
-                $this->resolveTerCategory($contract),
+                $this->resolveTerCategory($taxHistory),
                 $gross
             );
             $pph21 = $gross * $rate;

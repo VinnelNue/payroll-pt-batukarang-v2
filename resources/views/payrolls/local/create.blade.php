@@ -1379,22 +1379,29 @@ $tableColspan =
                                         $currentPeriod
                                     );
 
-                                // Basis finansial hanya aman dipakai jika seluruh resolver
-                                // menyatakan satu basis payroll yang jelas.
+                                // Payroll basis uses all segment histories; the selected
+                                // record below is only for job/level display and tax metadata.
                                 $contract = $periodPayrollResolution['status'] === 'ok'
                                     ? $periodPayrollResolution['history']
                                     : null;
 
-                                // Identitas boleh memakai history referensi periode untuk
-                                // membantu HRD melihat riwayat, tetapi bukan basis hitung.
                                 $displayContract = $periodPayrollResolution['history']
                                     ?? \App\Support\ContractHistoryResolver::forPeriod(
                                         $contractHistories,
                                         $currentPeriod
                                     );
 
-                                $periodContractStatus = $periodPayrollResolution['status'];
+                                $periodContractStatus = $emp->payroll_contract_status
+                                    ?? $periodPayrollResolution['status'];
                                 $periodHistoryItems = $periodPayrollResolution['histories'] ?? collect();
+                                $periodProration = $emp->payroll_contract_proration ?? null;
+                                $prorationSegments = collect($periodProration['segments'] ?? []);
+                                $periodHasProration = $periodProration
+                                    && (
+                                        $prorationSegments->count() > 1
+                                        || ((float) ($periodProration['covered_hours'] ?? 0)
+                                            + 0.01 < (float) ($periodProration['period_total_hours'] ?? 0))
+                                    );
                                 $periodHasMultipleJobs = $periodHistoryItems
                                     ->pluck('job_title')->filter()->unique()->count() > 1;
                                 $periodHasMultipleDepartments = $periodHistoryItems
@@ -1407,6 +1414,51 @@ $tableColspan =
 
                                 $existing =
                                     $emp->payrolls->first();
+
+                                // A locked payroll must render its immutable
+                                // saved proration snapshot, never a recalculation
+                                // based on whatever Contract History happens to
+                                // be present today.
+                                $savedProrationSegments = [];
+                                if ($existing?->is_locked) {
+                                    $savedProrationSegments = $existing->contract_proration_details ?? null;
+                                    if (is_string($savedProrationSegments)) {
+                                        $decodedProration = json_decode($savedProrationSegments, true);
+                                        $savedProrationSegments = is_array($decodedProration) ? $decodedProration : [];
+                                    } elseif ($savedProrationSegments instanceof \Illuminate\Support\Collection) {
+                                        $savedProrationSegments = $savedProrationSegments->all();
+                                    }
+
+                                    if (is_array($savedProrationSegments) && $savedProrationSegments !== []) {
+                                        $savedSegments = collect($savedProrationSegments);
+                                        $periodHistoryItemsForDisplay = $savedSegments;
+                                        $displayContract = (object) $savedSegments->last();
+                                        $periodContractStatus = 'ok';
+                                        $periodHasMultipleJobs = $savedSegments->pluck('job_title')->filter()->unique()->count() > 1;
+                                        $periodHasMultipleDepartments = $savedSegments->pluck('department')->filter()->unique()->count() > 1;
+                                        $periodHasOverlap = false;
+                                        $periodProration = [
+                                            'segments' => $savedSegments->all(),
+                                            'basic_salary' => round((float) $savedSegments->sum('prorated_basic_salary'), 2),
+                                            'allowance' => round((float) $savedSegments->sum('prorated_allowance'), 2),
+                                            'covered_hours' => round((float) $savedSegments->sum('scheduled_hours'), 2),
+                                            'period_total_hours' => (float) ($savedSegments->first()['period_total_hours'] ?? 0),
+                                        ];
+                                    } else {
+                                        // Legacy locked payrolls predate the
+                                        // segment snapshot. Preserve their saved
+                                        // monthly amounts without inventing detail.
+                                        $periodProration = null;
+                                        $periodHistoryItemsForDisplay = collect();
+                                    }
+
+                                    $prorationSegments = collect($periodProration['segments'] ?? []);
+                                    $periodHasProration = $periodProration && (
+                                        $prorationSegments->count() > 1
+                                        || ((float) ($periodProration['covered_hours'] ?? 0)
+                                            + 0.01 < (float) ($periodProration['period_total_hours'] ?? 0))
+                                    );
+                                }
 
 
                                 /*
@@ -1483,8 +1535,25 @@ $tableColspan =
                                 );
 
 
-                                $level =
-                                    $displayContract?->level;
+                                $periodHistoryItemsForAccess = ($existing?->is_locked)
+                                    ? ($periodHistoryItemsForDisplay ?? collect())
+                                    : $periodHistoryItems;
+                                $periodLevels = $periodHistoryItemsForAccess
+                                    ->pluck('level')
+                                    ->filter(static fn ($value) => is_numeric($value))
+                                    ->map(static fn ($value) => (int) $value);
+                                $highestPeriodLevel = $periodLevels->isNotEmpty()
+                                    ? $periodLevels->max()
+                                    : null;
+                                $allPeriodLevelsKnown = $periodHistoryItemsForAccess->isNotEmpty()
+                                    && $periodLevels->count() === $periodHistoryItemsForAccess->count();
+                                if ($existing?->is_locked && $periodHistoryItemsForAccess->isEmpty()) {
+                                    // The legacy snapshot has no historical
+                                    // level breakdown. Do not reveal financial
+                                    // data to non-Finance roles by guessing.
+                                    $allPeriodLevelsKnown = false;
+                                }
+                                $level = $displayContract?->level;
 
 
                                 /*
@@ -1506,17 +1575,20 @@ $tableColspan =
                                 $canViewLevel =
                                     $isFinanceRole
                                     || (
-                                        $level !== null
-                                        && (int) $level <= 13
+                                        $allPeriodLevelsKnown
+                                        && $highestPeriodLevel !== null
+                                        && $highestPeriodLevel <= 13
                                     );
 
-
+                                // Never reveal salary/level when ANY segment in
+                                // this month crosses the existing level-13 boundary.
                                 $canViewFinancial =
                                     $isFinanceRole
                                     || (
                                         $isHeadHrd
-                                        && $level !== null
-                                        && (int) $level <= 13
+                                        && $allPeriodLevelsKnown
+                                        && $highestPeriodLevel !== null
+                                        && $highestPeriodLevel <= 13
                                     );
 
 
@@ -1769,103 +1841,53 @@ $tableColspan =
                                 |--------------------------------------------------------------------------
                                 */
 
-                                $isManualBpjs =
-                                    (bool) (
-                                        $contract
-                                            ?->use_manual_bpjs
-                                        ?? false
-                                    );
-
-
-                                $existingBpjsTk =
-                                    (float) (
-                                        $existing
-                                            ?->bpjs_tk_deduction
-                                        ?? 0
-                                    );
-
-
-                                $existingBpjsKs =
-                                    (float) (
-                                        $existing
-                                            ?->bpjs_ks_deduction
-                                        ?? 0
-                                    );
-
-
-                                $hasSavedPayrollBpjs =
-                                    $existingBpjsTk > 0
-                                    || $existingBpjsKs > 0;
-
+                                $existingBpjsTk = (float) ($existing?->bpjs_tk_deduction ?? 0);
+                                $existingBpjsKs = (float) ($existing?->bpjs_ks_deduction ?? 0);
+                                // A locked payroll's saved BPJS values are
+                                // authoritative even when both are exactly zero.
+                                $hasSavedPayrollBpjs = (bool) $existing?->is_locked;
 
                                 $bpjsTkPreview = 0.0;
                                 $bpjsKsPreview = 0.0;
+                                $isManualBpjs = $prorationSegments->contains(
+                                    static fn ($segment) => !empty($segment['use_manual_bpjs'])
+                                );
 
+                                if ($hasSavedPayrollBpjs) {
+                                    // Locked payroll preserves its saved BPJS snapshot.
+                                    $bpjsTkPreview = $existingBpjsTk;
+                                    $bpjsKsPreview = $existingBpjsKs;
+                                } elseif ($prorationSegments->isNotEmpty()) {
+                                    foreach ($prorationSegments as $segment) {
+                                        $ratio = (float) ($segment['proration_ratio'] ?? 0);
+                                        if ($ratio <= 0) continue;
 
-                                if ($isManualBpjs) {
+                                        if (!empty($segment['use_manual_bpjs'])) {
+                                            $bpjsTkPreview += (float) ($segment['manual_bpjs_tk_employee'] ?? 0) * $ratio;
+                                            $bpjsKsPreview += (float) ($segment['manual_bpjs_ks_employee'] ?? 0) * $ratio;
+                                            continue;
+                                        }
 
-                                    $bpjsTkPreview =
-                                        (float) (
-                                            $contract
-                                                ?->manual_bpjs_tk_employee
-                                            ?? 0
-                                        );
-
-
-                                    $bpjsKsPreview =
-                                        (float) (
-                                            $contract
-                                                ?->manual_bpjs_ks_employee
-                                            ?? 0
-                                        );
-
-                                } elseif (
-                                    $hasSavedPayrollBpjs
-                                ) {
-
-                                    $bpjsTkPreview =
-                                        $existingBpjsTk;
-
-                                    $bpjsKsPreview =
-                                        $existingBpjsKs;
-
-                                } else {
-
-                                    $basicSalaryPreview =
-                                        (float) (
-                                            $contract
-                                                ?->basic_salary
-                                            ?? 0
-                                        );
-
-
-                                    $bpjsTkPreview =
-                                        (
-                                            $contract
-                                                ?->is_bpjstk_active
-                                            ?? false
-                                        )
-                                            ? (
-                                                $basicSalaryPreview
-                                                * $tkRatePreview
-                                            )
-                                            : 0;
-
-
-                                    $bpjsKsPreview =
-                                        (
-                                            $contract
-                                                ?->is_bpjs_health_active
-                                            ?? false
-                                        )
-                                            ? (
-                                                min(
-                                                    $basicSalaryPreview,
-                                                    $ksCapPreview
-                                                )
-                                                * $ksRatePreview
-                                            )
-                                            : 0;
+                                        $segmentWageBase = (float) ($segment['prorated_basic_salary'] ?? 0)
+                                            + (float) ($segment['prorated_allowance'] ?? 0);
+                                        if (!empty($segment['is_bpjstk_active'])) {
+                                            $bpjsTkPreview += $segmentWageBase * $tkRatePreview;
+                                        }
+                                        if (!empty($segment['is_bpjs_health_active'])) {
+                                            $bpjsKsPreview += min($segmentWageBase, $ksCapPreview * $ratio) * $ksRatePreview;
+                                        }
+                                    }
+                                    $bpjsTkPreview = round($bpjsTkPreview, 2);
+                                    $bpjsKsPreview = round($bpjsKsPreview, 2);
+                                } elseif ($contract) {
+                                    $basicSalaryPreview = (float) ($contract->basic_salary ?? 0);
+                                    $allowancePreview = (float) $contract->allowance;
+                                    $bpjsTkPreview = $contract->is_bpjstk_active
+                                        ? ($basicSalaryPreview + $allowancePreview) * $tkRatePreview
+                                        : 0;
+                                    $bpjsKsPreview = $contract->is_bpjs_health_active
+                                        ? min($basicSalaryPreview + $allowancePreview, $ksCapPreview) * $ksRatePreview
+                                        : 0;
                                 }
 
                             @endphp
@@ -1920,10 +1942,10 @@ $tableColspan =
                                               style="font-size:.62rem;">
                                             Ada jeda kontrak pada periode ini
                                         </span>
-                                    @elseif($periodContractStatus === 'compensation_change')
-                                        <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle rounded-pill px-2 py-0 mt-1"
+                                    @elseif($periodProration && $periodHasProration)
+                                        <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle rounded-pill px-2 py-0 mt-1"
                                               style="font-size:.62rem;">
-                                            Perubahan kompensasi di tengah bulan - perlu aturan prorata
+                                            Prorata aktif · {{ $prorationSegments->count() }} segmen · {{ number_format((float) $periodProration['covered_hours'], 1, ',', '.') }} / {{ number_format((float) $periodProration['period_total_hours'], 1, ',', '.') }} jam normal
                                         </span>
                                     @elseif($periodContractStatus === 'no_history' && $contractHistories->isNotEmpty())
                                         <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle rounded-pill px-2 py-0 mt-1"
@@ -1935,6 +1957,30 @@ $tableColspan =
                                               style="font-size:.62rem;">
                                             Belum ada Contract History
                                         </span>
+                                    @endif
+
+                                    @if($periodProration && $periodHasProration)
+                                        @if($canViewFinancial)
+                                            <div class="small text-muted mt-1">
+                                                Gaji pokok prorata: <strong>Rp {{ number_format((float) $periodProration['basic_salary'], 0, ',', '.') }}</strong>
+                                                · Tunjangan prorata: <strong>Rp {{ number_format((float) $periodProration['allowance'], 0, ',', '.') }}</strong>
+                                            </div>
+                                            <details class="small mt-1">
+                                                <summary class="text-primary" style="cursor:pointer;">Lihat rincian dasar gaji tiap segmen</summary>
+                                                <div class="border rounded p-2 mt-1 bg-light">
+                                                    @foreach($prorationSegments as $segment)
+                                                        <div class="py-1 {{ !$loop->last ? 'border-bottom' : '' }}">
+                                                            <strong>{{ \Carbon\Carbon::parse($segment['start_date'])->format('d/m/Y') }} – {{ \Carbon\Carbon::parse($segment['end_date'])->format('d/m/Y') }}</strong>
+                                                            <div>Level {{ $segment['level'] ?? '-' }} · {{ number_format((float) $segment['scheduled_hours'], 1, ',', '.') }} jam</div>
+                                                            <div>Gaji bulanan Rp {{ number_format((float) $segment['monthly_basic_salary'], 0, ',', '.') }} → prorata Rp {{ number_format((float) $segment['prorated_basic_salary'], 0, ',', '.') }}</div>
+                                                            <div>Tunjangan bulanan Rp {{ number_format((float) $segment['monthly_allowance'], 0, ',', '.') }} → prorata Rp {{ number_format((float) $segment['prorated_allowance'], 0, ',', '.') }}</div>
+                                                        </div>
+                                                    @endforeach
+                                                </div>
+                                            </details>
+                                        @else
+                                            <small class="text-muted d-block mt-1">Prorata beberapa segmen kontrak diterapkan. Rincian finansial mengikuti hak akses.</small>
+                                        @endif
                                     @endif
 
                                     @if(!empty($previousGantunganData['basis_missing']))

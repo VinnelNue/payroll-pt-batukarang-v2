@@ -83,10 +83,10 @@ final class ContractHistoryResolver
     }
 
     /**
-     * Resolve one salary basis for payroll's one-row-per-month schema.
-     * Several sequential histories are allowed only when basic_salary and
-     * allowance are identical. If they differ, the caller must stop and ask
-     * for an explicit mid-month payroll rule rather than silently choosing.
+     * Resolve every Contract History segment intersecting a monthly payroll.
+     * A month may contain multiple sequential salary/level histories; the
+     * payroll calculator must prorate each segment instead of choosing one.
+     * Gaps and overlaps remain blocking conditions.
      *
      * @return array{status:string,history:mixed,histories:Collection,compensation_change:bool,overlap:bool}
      */
@@ -132,6 +132,7 @@ final class ContractHistoryResolver
             ->map(static fn ($history) => implode('|', [
                 self::moneySignature($history->basic_salary ?? 0),
                 self::moneySignature($history->allowance ?? 0),
+                (int) ($history->level ?? 0),
                 (int) ($history->is_bpjstk_active ?? 0),
                 (int) ($history->is_bpjs_health_active ?? 0),
                 (int) ($history->use_manual_bpjs ?? 0),
@@ -144,18 +145,11 @@ final class ContractHistoryResolver
             ->unique()
             ->values();
 
-        if ($compensationSignatures->count() > 1) {
-            return [
-                'status' => 'compensation_change',
-                'history' => null,
-                'histories' => $items,
-                'compensation_change' => true,
-                'overlap' => false,
-            ];
-        }
+        $compensationChanged = $compensationSignatures->count() > 1;
 
-        // If one record covers the first day, prefer it; otherwise use the
-        // earliest history intersecting the month (e.g. a mid-month hire).
+        // The selected history is for identity/display and tax metadata only.
+        // Payroll salary amounts must use every item in `histories` and apply
+        // the period's effective-hours proration to each one.
         $atStart = self::matchingDate($items, $periodStart);
         $selected = $atStart->count() === 1 ? $atStart->first() : $items->first();
 
@@ -163,7 +157,7 @@ final class ContractHistoryResolver
             'status' => 'ok',
             'history' => $selected,
             'histories' => $items,
-            'compensation_change' => false,
+            'compensation_change' => $compensationChanged,
             'overlap' => false,
         ];
     }
