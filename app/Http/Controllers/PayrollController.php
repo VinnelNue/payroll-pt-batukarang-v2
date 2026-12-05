@@ -1033,159 +1033,107 @@ class PayrollController extends Controller
     // IMPORT ABSENSI
     // ============================================================
 
-    public function import(Request $request)
-    {
-        abort_unless(
-            $this->canImportAttendance(),
-            403
+   public function import(Request $request)
+{
+    abort_unless(
+        $this->canImportAttendance(),
+        403
+    );
+
+    $request->validate([
+        'file' => [
+            'required',
+            'file',
+            'mimes:zip,xlsx,xls,csv',
+            'max:20480',
+        ],
+
+        'period_month' => [
+            'required',
+            'date_format:Y-m',
+        ],
+    ]);
+
+    $period =
+        $request->input('period_month');
+
+    $file =
+        $request->file('file');
+
+    $extension =
+        strtolower(
+            $file->getClientOriginalExtension()
         );
 
-        $request->validate([
-            'file' => [
-                'required',
-                'file',
-                'mimes:zip,xlsx,xls,csv',
-                'max:20480',
-            ],
+    $folderName = null;
 
-            'period_month' => [
-                'required',
-                'date_format:Y-m',
-            ],
-        ]);
+    try {
 
-        $period =
-            $request->input('period_month');
+        // Buang buffer dari proses sebelumnya, terutama bila aplikasi
+        // berjalan pada worker PHP yang tidak langsung berhenti.
+        AttendanceImport::resetBuffer();
 
-        $file =
-            $request->file('file');
+        if ($extension === 'zip') {
 
-        $extension =
-            strtolower(
-                $file->getClientOriginalExtension()
-            );
+            $zip = new ZipArchive();
 
-        $folderName = null;
+            $status =
+                $zip->open(
+                    $file->getRealPath()
+                );
 
-        try {
+            if ($status !== true) {
+                return redirect()
+                    ->back()
+                    ->with(
+                        'error',
+                        'Gagal membuka file ZIP.'
+                    );
+            }
 
-            // Buang buffer dari proses sebelumnya, terutama bila aplikasi
-            // berjalan pada worker PHP yang tidak langsung berhenti.
-            AttendanceImport::resetBuffer();
+            $maxUncompressedBytes =
+                200 * 1024 * 1024;
 
-            if ($extension === 'zip') {
+            $totalUncompressedBytes = 0;
 
-                $zip = new ZipArchive();
+            for (
+                $i = 0;
+                $i < $zip->numFiles;
+                $i++
+            ) {
 
-                $status =
-                    $zip->open(
-                        $file->getRealPath()
+                $stat =
+                    $zip->statIndex($i);
+
+                $name =
+                    (string) (
+                        $stat['name'] ?? ''
                     );
 
-                if ($status !== true) {
-                    return redirect()
-                        ->back()
-                        ->with(
-                            'error',
-                            'Gagal membuka file ZIP.'
-                        );
-                }
-
-                $maxUncompressedBytes =
-                    200 * 1024 * 1024;
-
-                $totalUncompressedBytes = 0;
-
-                for (
-                    $i = 0;
-                    $i < $zip->numFiles;
-                    $i++
-                ) {
-
-                    $stat =
-                        $zip->statIndex($i);
-
-                    $name =
-                        (string) (
-                            $stat['name'] ?? ''
-                        );
-
-                    $size =
-                        (int) (
-                            $stat['size'] ?? 0
-                        );
-
-                    if (
-                        str_contains(
-                            $name,
-                            '../'
-                        )
-                        ||
-                        str_contains(
-                            $name,
-                            '..\\'
-                        )
-                        ||
-                        str_starts_with(
-                            $name,
-                            '/'
-                        )
-                        ||
-                        preg_match(
-                            '/^[A-Za-z]:[\\\\\/]/',
-                            $name
-                        )
-                    ) {
-                        $zip->close();
-
-                        return redirect()
-                            ->back()
-                            ->with(
-                                'error',
-                                'ZIP ditolak karena path file tidak aman.'
-                            );
-                    }
-
-                    $totalUncompressedBytes +=
-                        $size;
-
-                    if (
-                        $totalUncompressedBytes
-                        > $maxUncompressedBytes
-                    ) {
-                        $zip->close();
-
-                        return redirect()
-                            ->back()
-                            ->with(
-                                'error',
-                                'Ukuran hasil ekstraksi ZIP terlalu besar.'
-                            );
-                    }
-                }
-
-                $folderName =
-                    'temp_absensi_'
-                    . now()->format('Ymd_His')
-                    . '_'
-                    . Str::random(12);
-
-                $extractPath =
-                    storage_path(
-                        'app/' . $folderName
+                $size =
+                    (int) (
+                        $stat['size'] ?? 0
                     );
-
-                if (!is_dir($extractPath)) {
-                    mkdir(
-                        $extractPath,
-                        0750,
-                        true
-                    );
-                }
 
                 if (
-                    !$zip->extractTo(
-                        $extractPath
+                    str_contains(
+                        $name,
+                        '../'
+                    )
+                    ||
+                    str_contains(
+                        $name,
+                        '..\\'
+                    )
+                    ||
+                    str_starts_with(
+                        $name,
+                        '/'
+                    )
+                    ||
+                    preg_match(
+                        '/^[A-Za-z]:[\\\\\/]/',
+                        $name
                     )
                 ) {
                     $zip->close();
@@ -1194,138 +1142,134 @@ class PayrollController extends Controller
                         ->back()
                         ->with(
                             'error',
-                            'Gagal mengekstrak file ZIP.'
+                            'ZIP ditolak karena path file tidak aman.'
                         );
                 }
 
-                $zip->close();
+                $totalUncompressedBytes +=
+                    $size;
 
-                $extractedFiles = [];
-
-                $iterator =
-                    new \RecursiveIteratorIterator(
-                        new \RecursiveDirectoryIterator(
-                            $extractPath,
-                            \FilesystemIterator::SKIP_DOTS
-                        )
-                    );
-
-                foreach (
-                    $iterator as $entry
+                if (
+                    $totalUncompressedBytes
+                    > $maxUncompressedBytes
                 ) {
+                    $zip->close();
 
-                    if (!$entry->isFile()) {
-                        continue;
-                    }
-
-                    $ext =
-                        strtolower(
-                            $entry->getExtension()
-                        );
-
-                    if (
-                        in_array(
-                            $ext,
-                            [
-                                'xls',
-                                'xlsx',
-                                'csv',
-                            ],
-                            true
-                        )
-                    ) {
-                        $extractedFiles[] =
-                            $entry->getPathname();
-                    }
-                }
-
-                if (empty($extractedFiles)) {
                     return redirect()
                         ->back()
                         ->with(
                             'error',
-                            'Tidak ditemukan file Excel/CSV di dalam archive ZIP.'
+                            'Ukuran hasil ekstraksi ZIP terlalu besar.'
                         );
                 }
-
-                foreach (
-                    $extractedFiles as $filePath
-                ) {
-                    Excel::import(
-                        new AttendanceImport(
-                            $period,
-                            basename($filePath)
-                        ),
-                        $filePath
-                    );
-                }
-
-                [$fingerprintSummary, $snapshotRefreshed] = DB::transaction(function () use ($period): array {
-                    $summary = AttendanceImport::saveSummaryToDatabase($period);
-                    $affectedEmployeeIds = $summary['resolved_employee_ids_by_period'][$period] ?? [];
-                    $refreshed = $this->refreshLockedPayrollAttendanceSnapshots($period, $affectedEmployeeIds);
-
-                    return [$summary, $refreshed];
-                });
-
             }
 
-            // Coba kenali workbook payroll hasil export terlebih dahulu.
-            // Workbook tersebut memiliki sheet "Detail Lengkap" dengan ID
-            // karyawan internal tersembunyi dan kalender tanggal asli.
-            $calendarImport = new PayrollCalendarAttendanceImport(
-                $period,
-                $this->getPeriodCutoffDay($period),
-                Payroll::query()
-                    ->where('period_month', $period)
-                    ->where('is_locked', true)
-                    ->exists(),
-                $this->attendanceScope($request)
-            );
+            $folderName =
+                'temp_absensi_'
+                . now()->format('Ymd_His')
+                . '_'
+                . Str::random(12);
 
-            Excel::import($calendarImport, $file);
+            $extractPath =
+                storage_path(
+                    'app/' . $folderName
+                );
 
-            if ($calendarImport->sheetWasFound()) {
-                if (!$calendarImport->wasRecognized()) {
-                    return redirect()
-                        ->back()
-                        ->with(
-                            'error',
-                            'Sheet Detail Lengkap ditemukan, tetapi bukan template export payroll terbaru. Silakan export ulang sebelum melakukan import.'
-                        );
-                }
+            if (!is_dir($extractPath)) {
+                mkdir(
+                    $extractPath,
+                    0750,
+                    true
+                );
+            }
 
-                $summary = $calendarImport->summary();
+            if (
+                !$zip->extractTo(
+                    $extractPath
+                )
+            ) {
+                $zip->close();
 
                 return redirect()
                     ->back()
                     ->with(
-                        'success',
-                        'Import kalender payroll selesai. '
-                        . 'Baru: ' . $summary['inserted'] . ', '
-                        . 'update: ' . $summary['updated'] . ', '
-                        . 'tetap: ' . $summary['unchanged'] . ', '
-                        . 'dilewati karena terkunci: ' . $summary['skipped_locked'] . ', '
-                        . 'placeholder: ' . $summary['skipped_placeholder'] . ', '
-                        . 'di luar kelompok halaman: ' . ($summary['skipped_wrong_scope'] ?? 0) . ', '
-                        . 'CM yang tidak sesuai kasus/karyawan perempuan: ' . ($summary['skipped_maternity'] ?? 0) . '.'
+                        'error',
+                        'Gagal mengekstrak file ZIP.'
                     );
             }
 
-            // Bukan workbook payroll: pertahankan jalur import fingerprint lama.
-            Excel::import(
-                new AttendanceImport($period, $file->getClientOriginalName()),
-                $file
-            );
+            $zip->close();
+
+            $extractedFiles = [];
+
+            $iterator =
+                new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator(
+                        $extractPath,
+                        \FilesystemIterator::SKIP_DOTS
+                    )
+                );
+
+            foreach (
+                $iterator as $entry
+            ) {
+
+                if (!$entry->isFile()) {
+                    continue;
+                }
+
+                $ext =
+                    strtolower(
+                        $entry->getExtension()
+                    );
+
+                if (
+                    in_array(
+                        $ext,
+                        [
+                            'xls',
+                            'xlsx',
+                            'csv',
+                        ],
+                        true
+                    )
+                ) {
+                    $extractedFiles[] =
+                        $entry->getPathname();
+                }
+            }
+
+            if (empty($extractedFiles)) {
+                return redirect()
+                    ->back()
+                    ->with(
+                        'error',
+                        'Tidak ditemukan file Excel/CSV di dalam archive ZIP.'
+                    );
+            }
+
+            foreach (
+                $extractedFiles as $filePath
+            ) {
+                Excel::import(
+                    new AttendanceImport(
+                        $period,
+                        basename($filePath)
+                    ),
+                    $filePath
+                );
+            }
 
             [$fingerprintSummary, $snapshotRefreshed] = DB::transaction(function () use ($period): array {
-                    $summary = AttendanceImport::saveSummaryToDatabase($period);
-                    $affectedEmployeeIds = $summary['resolved_employee_ids_by_period'][$period] ?? [];
-                    $refreshed = $this->refreshLockedPayrollAttendanceSnapshots($period, $affectedEmployeeIds);
+                $summary = AttendanceImport::saveSummaryToDatabase($period);
+                $affectedEmployeeIds = $summary['resolved_employee_ids_by_period'][$period] ?? [];
+                $refreshed = $this->refreshLockedPayrollAttendanceSnapshots($period, $affectedEmployeeIds);
 
-                    return [$summary, $refreshed];
-                });
+                return [$summary, $refreshed];
+            });
 
+            // ZIP sudah selesai diproses sebagai kumpulan file fingerprint.
+            // Hentikan alur di sini agar ZIP tidak dibaca lagi sebagai workbook Excel.
             return redirect()
                 ->back()
                 ->with(
@@ -1348,28 +1292,108 @@ class PayrollController extends Controller
                     . ($fingerprintSummary['raw_logs_unmatched'] ?? 0)
                     . '.'
                 );
+        }
 
-        } catch (Throwable $e) {
+        // Coba kenali workbook payroll hasil export terlebih dahulu.
+        // Workbook tersebut memiliki sheet "Detail Lengkap" dengan ID
+        // karyawan internal tersembunyi dan kalender tanggal asli.
+        $calendarImport = new PayrollCalendarAttendanceImport(
+            $period,
+            $this->getPeriodCutoffDay($period),
+            Payroll::query()
+                ->where('period_month', $period)
+                ->where('is_locked', true)
+                ->exists(),
+            $this->attendanceScope($request)
+        );
 
-            report($e);
+        Excel::import($calendarImport, $file);
+
+        if ($calendarImport->sheetWasFound()) {
+            if (!$calendarImport->wasRecognized()) {
+                return redirect()
+                    ->back()
+                    ->with(
+                        'error',
+                        'Sheet Detail Lengkap ditemukan, tetapi bukan template export payroll terbaru. Silakan export ulang sebelum melakukan import.'
+                    );
+            }
+
+            $summary = $calendarImport->summary();
 
             return redirect()
                 ->back()
                 ->with(
-                    'error',
-                    'Gagal memproses file absensi: '
-                    . $e->getMessage()
+                    'success',
+                    'Import kalender payroll selesai. '
+                    . 'Baru: ' . $summary['inserted'] . ', '
+                    . 'update: ' . $summary['updated'] . ', '
+                    . 'tetap: ' . $summary['unchanged'] . ', '
+                    . 'dilewati karena terkunci: ' . $summary['skipped_locked'] . ', '
+                    . 'placeholder: ' . $summary['skipped_placeholder'] . ', '
+                    . 'di luar kelompok halaman: ' . ($summary['skipped_wrong_scope'] ?? 0) . ', '
+                    . 'CM yang tidak sesuai kasus/karyawan perempuan: ' . ($summary['skipped_maternity'] ?? 0) . '.'
                 );
+        }
 
-        } finally {
+        // Bukan workbook payroll: pertahankan jalur import fingerprint lama.
+        Excel::import(
+            new AttendanceImport($period, $file->getClientOriginalName()),
+            $file
+        );
 
-            if ($folderName) {
-                Storage::deleteDirectory(
-                    $folderName
-                );
-            }
+        [$fingerprintSummary, $snapshotRefreshed] = DB::transaction(function () use ($period): array {
+                $summary = AttendanceImport::saveSummaryToDatabase($period);
+                $affectedEmployeeIds = $summary['resolved_employee_ids_by_period'][$period] ?? [];
+                $refreshed = $this->refreshLockedPayrollAttendanceSnapshots($period, $affectedEmployeeIds);
+
+                return [$summary, $refreshed];
+            });
+
+        return redirect()
+            ->back()
+            ->with(
+                'success',
+                'File absensi fingerprint berhasil diimpor. Scan mentah: '
+                . ($fingerprintSummary['raw_logs_processed'] ?? 0)
+                . '; dummy Cut Off diganti: '
+                . ($fingerprintSummary['replaced_cutoff_auto'] ?? 0)
+                . '; record diperbarui: '
+                . ($fingerprintSummary['updated'] ?? 0)
+                . '; record baru: '
+                . ($fingerprintSummary['inserted'] ?? 0)
+                . '; manual dilindungi: '
+                . ($fingerprintSummary['skipped_manual'] ?? 0)
+                . '; dilewati karena periode berikutnya terkunci: '
+                . ($fingerprintSummary['skipped_next_period_locked'] ?? 0)
+                . '; snapshot payroll disegarkan: '
+                . $snapshotRefreshed
+                . '; scan tidak cocok: '
+                . ($fingerprintSummary['raw_logs_unmatched'] ?? 0)
+                . '.'
+            );
+
+    } catch (Throwable $e) {
+
+        report($e);
+
+        return redirect()
+            ->back()
+            ->with(
+                'error',
+                'Gagal memproses file absensi: '
+                . $e->getMessage()
+            );
+
+    } finally {
+
+        if ($folderName) {
+            Storage::deleteDirectory(
+                $folderName
+            );
         }
     }
+}
 
     // ============================================================
     // STORE / HITUNG REKAP & PAYROLL

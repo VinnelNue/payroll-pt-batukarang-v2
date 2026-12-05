@@ -12,7 +12,7 @@
         -webkit-appearance: none !important;
         -moz-appearance: none !important;
         appearance: none !important;
-        background-image: none !important;
+        background-image: none !important;  
         padding: 0 !important;
         text-align: center !important;
         text-align-last: center !important;

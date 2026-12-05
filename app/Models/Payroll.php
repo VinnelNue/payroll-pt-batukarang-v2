@@ -15,6 +15,7 @@ class Payroll extends Model
     protected $casts = [
         'daily_attendance' => 'array',
         'sunday_overtime_details' => 'array',
+        'contract_proration_details' => 'array',
         'is_locked' => 'boolean',
         'unlock_requested' => 'boolean',
         'is_bpjs_override' => 'boolean',
@@ -44,6 +45,7 @@ class Payroll extends Model
         'sunday_overtime_details',
         'basic_salary',
         'allowance',
+        'contract_proration_details',
         'overtime_pay',
         'maternity_leave_pay',
         'maternity_case_id',
